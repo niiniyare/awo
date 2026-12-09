@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	goredis "github.com/go-redis/redis/v8"
@@ -93,6 +94,11 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("bootstrap: postgres: %w", err)
 	}
 	slog.Info("postgres connected", "app", cfg.AppName)
+
+	if err := validateServingRole(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("bootstrap: postgres role safety: %w", err)
+	}
 
 	// Step 2: Redis.
 	rdb, err := initRedis(ctx, cfg)
@@ -173,4 +179,68 @@ func initRedis(ctx context.Context, cfg Config) (*goredis.Client, error) {
 		return nil, fmt.Errorf("ping: %w", err)
 	}
 	return rdb, nil
+}
+
+// validateServingRole rejects any PostgreSQL role — the connecting role
+// itself, or any role it is a MEMBER of and could therefore SET ROLE to —
+// that can bypass Row Level Security. FORCE ROW LEVEL SECURITY cannot stop
+// a superuser or BYPASSRLS role; CREATEROLE is rejected too as zero-cost
+// least-privilege defense-in-depth (a serving role never needs it, and it
+// was a real self-escalation surface on PostgreSQL versions before 16).
+//
+// pg_has_role(..., 'MEMBER') is used deliberately instead of the more
+// precise PostgreSQL 16+ 'SET' privilege type: 'SET' does not exist before
+// 16 (this project documents 14+ as supported), and 'MEMBER' is a strict
+// superset of 'SET' — a role granted membership WITH SET FALSE still
+// reports true for 'MEMBER' even though it genuinely cannot SET ROLE to
+// the target. That makes 'MEMBER' unable to miss a real escalation path on
+// any supported version, at the cost of rejecting a handful of deliberately
+// locked-down configurations that posed no real risk — the correct
+// trade-off for a fail-closed startup gate.
+func validateServingRole(ctx context.Context, pool *pgxpool.Pool) error {
+	rows, err := pool.Query(ctx, `
+		SELECT r.rolname, r.rolsuper, r.rolbypassrls, r.rolcreaterole
+		FROM pg_roles r
+		WHERE pg_has_role(current_user, r.rolname, 'MEMBER')
+		  AND (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole)
+	`)
+	if err != nil {
+		return fmt.Errorf("query role attributes: %w", err)
+	}
+	defer rows.Close()
+
+	var unsafe []string
+	for rows.Next() {
+		var rolname string
+		var rolsuper, rolbypassrls, rolcreaterole bool
+		if err := rows.Scan(&rolname, &rolsuper, &rolbypassrls, &rolcreaterole); err != nil {
+			return fmt.Errorf("scan role attributes: %w", err)
+		}
+		var reasons []string
+		if rolsuper {
+			reasons = append(reasons, "superuser")
+		}
+		if rolbypassrls {
+			reasons = append(reasons, "bypassrls")
+		}
+		if rolcreaterole {
+			reasons = append(reasons, "createrole")
+		}
+		unsafe = append(unsafe, fmt.Sprintf("%s (%s)", rolname, strings.Join(reasons, ", ")))
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read role attributes: %w", err)
+	}
+	if len(unsafe) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"the connecting role can bypass Row Level Security via: %s — "+
+			"FORCE ROW LEVEL SECURITY cannot stop a superuser, bypassrls, or createrole-privileged role. "+
+			"Configure DATABASE_URL to use a restricted role (NOSUPERUSER NOBYPASSRLS NOCREATEROLE) for serving "+
+			"(cmd/server / awo serve); use a separate, privileged role only for migrations (cmd/migrate / awo migrate). "+
+			"See docs/18-security/SECURITY_MODEL.md and README.md for how to create one",
+		strings.Join(unsafe, "; "),
+	)
 }

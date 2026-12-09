@@ -38,18 +38,39 @@ import (
 	// Add new framework modules here as they are created.
 	//
 	// NOTE (see docs/00-overview/TECHNICAL_FINDINGS_AND_FUTURE_IMPROVEMENTS.md
-	// §B "orphaned platform migrations"): platform/organization, settings,
-	// flags, metadata, registry, and notifications (plural) all have real
-	// migrations/*.sql files that are NOT registered here, and therefore
-	// cannot actually be applied by this binary against a fresh database
-	// today, despite their Go entity definitions being fully wired elsewhere.
-	// examples/expense/migrations is deliberately registered correctly below
-	// so this showcase module does not repeat that gap.
+	// §B "orphaned platform migrations" and docs/audit/TECHNICAL_DEBT.md P0-2):
+	// platform/organization, settings, flags, metadata, and registry were
+	// previously unregistered here (real migrations/*.sql files existed on
+	// disk but were never applied by this binary) — fixed in Phase 0. Their
+	// filenames were also renumbered from a stale 14-digit timestamp
+	// convention to the 3-digit convention migration.BuildFS actually reads;
+	// none had ever been successfully applied anywhere, so renumbering them
+	// changed no previously-applied migration's identity.
+	//
+	// platform/notifications (plural) is deliberately NOT registered here.
+	// A separate, simpler package, platform/notification (singular, imported
+	// below), already registers the live "platform.notification" entity that
+	// cmd/server actually serves; the plural package declares an entity with
+	// the identical Name+Module and an incompatible column set, and is
+	// referenced only by the already-stale tests/integration/db_test.go
+	// (never a live binary). Registering its migration would create a table
+	// for an entity nothing registers today — see docs/audit/TECHNICAL_DEBT.md
+	// for the full analysis before touching this.
+	//
+	// platform/tenant's org_unit/branch tables are also deliberately left
+	// unmigrated: platform_organization (below) is their live successor,
+	// confirmed by zero Go references to org_unit/OrgUnit/platform_branch
+	// anywhere in this repository.
 	_ "awo.so/awo/events/outbox/migrations"
 	_ "awo.so/awo/examples/expense/migrations"
 	_ "awo.so/awo/migration/bootstrap"
 	_ "awo.so/awo/platform/audit/migrations"
+	_ "awo.so/awo/platform/flags/migrations"
 	_ "awo.so/awo/platform/iam/migrations"
+	_ "awo.so/awo/platform/metadata/migrations"
+	_ "awo.so/awo/platform/organization/migrations"
+	_ "awo.so/awo/platform/registry/migrations"
+	_ "awo.so/awo/platform/settings/migrations"
 	_ "awo.so/awo/platform/tenant/migrations"
 )
 

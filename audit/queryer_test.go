@@ -17,7 +17,7 @@ import (
 // nil for any input — it is the safe default when audit querying is disabled.
 func TestNoopQueryer_ReturnsEmpty(t *testing.T) {
 	q := audit.NoopQueryer{}
-	entries, err := q.History(context.Background(), "finance_invoice", uuid.New(), 0)
+	entries, err := q.History(context.Background(), uuid.New(), "finance_invoice", uuid.New(), 0)
 	require.NoError(t, err)
 	assert.Nil(t, entries)
 }
@@ -25,7 +25,7 @@ func TestNoopQueryer_ReturnsEmpty(t *testing.T) {
 // TestNoopQueryer_ZeroLimit verifies limit=0 is handled without error.
 func TestNoopQueryer_ZeroLimit(t *testing.T) {
 	q := audit.NoopQueryer{}
-	entries, err := q.History(context.Background(), "iam_user", uuid.Nil, 0)
+	entries, err := q.History(context.Background(), uuid.New(), "iam_user", uuid.Nil, 0)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 }

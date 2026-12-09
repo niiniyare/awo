@@ -107,6 +107,14 @@ func (p *Pipeline) RunBeforeCreate(pctx *CreateContext) (*def.EntityRecord, erro
 		return nil, err
 	}
 
+	// Stage 0: reject client-supplied values for server-managed fields.
+	// Checked on the INPUT, before defaults and naming series run, so the
+	// framework's own writes to these fields are unaffected — only a caller
+	// trying to set one is refused. See rejectReadOnlyWrites.
+	if err := rejectReadOnlyWrites(es, pctx.Data); err != nil {
+		return nil, err
+	}
+
 	record := &def.EntityRecord{
 		EntityName:   pctx.EntityName,
 		Data:         cloneMap(pctx.Data),
@@ -215,11 +223,15 @@ func (p *Pipeline) RunBeforeUpdate(pctx *UpdateContext, current *def.EntityRecor
 		},
 	}
 
-	// Check immutable fields.
+	// Check immutable and read-only fields together, so a request touching
+	// both gets one complete 422 rather than two round trips.
 	ve := &ValidationError{}
 	for field := range pctx.Data {
 		if es.ImmutableFields[field] {
 			ve.AddField(field, fmt.Sprintf("%s cannot be changed after creation", field))
+		}
+		if es.ReadOnlyFields[field] {
+			ve.AddField(field, fmt.Sprintf("%s is read-only and cannot be set through the API", field))
 		}
 	}
 	if !ve.IsEmpty() {
@@ -498,4 +510,48 @@ func mergeMaps(base, patch map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// rejectReadOnlyWrites refuses a mutation that supplies a value for any field
+// declared ReadOnly in the entity metadata.
+//
+// # Why this is enforced here
+//
+// FieldDef.ReadOnly was previously a presentation-only hint: it made the SDUI
+// generator render the field as read-only, and nothing else. A client that
+// ignored the generated form — any direct HTTP caller — could set the field
+// freely. An independent review classified that as a real gap: a field a
+// developer believes is protected ("read-only") was writable by anyone who
+// bypassed the UI.
+//
+// The check lives in the pipeline rather than in an HTTP handler because the
+// pipeline is the single choke point every mutation passes through: generated
+// CRUD, batch operations, action handlers and any future transport all reach
+// it. Enforcing in a handler would protect only the routes that remembered.
+//
+// # Policy: reject, do not silently ignore
+//
+// This follows the existing ImmutableFields precedent — a 422 naming the
+// field — rather than quietly dropping the value. Silently ignoring a
+// rejected field is how ReadOnly came to look enforced while doing nothing:
+// the caller gets a success response and believes the write landed. An
+// explicit error is observable to the client, to logs, and to tests.
+//
+// Framework-managed writes to these fields are unaffected: defaults, naming
+// series, hooks and action handlers operate on the record after this point,
+// not on the caller's input.
+func rejectReadOnlyWrites(es *compiler.EntitySchema, data map[string]any) error {
+	if len(es.ReadOnlyFields) == 0 || len(data) == 0 {
+		return nil
+	}
+	ve := &ValidationError{}
+	for field := range data {
+		if es.ReadOnlyFields[field] {
+			ve.AddField(field, fmt.Sprintf("%s is read-only and cannot be set through the API", field))
+		}
+	}
+	if ve.IsEmpty() {
+		return nil
+	}
+	return ve
 }

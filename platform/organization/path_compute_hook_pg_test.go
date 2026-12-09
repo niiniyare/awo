@@ -58,7 +58,9 @@ func setupOrgPGService(t *testing.T) (svc *service.EntityService, pool *pgxpool.
 	pool = testdb.SetupTestDB(t)
 	testdb.InstallTenantLifecycle(t, pool)
 
-	migrationPath := filepath.Join("migrations", "20260101000080_create_platform_organization.up.sql")
+	// Renamed in Phase 0 from the dead 14-digit-timestamp convention to the
+	// 3-digit convention migration.BuildFS actually reads.
+	migrationPath := filepath.Join("migrations", "001_platform_organization.up.sql")
 	migrationSQL, err := os.ReadFile(migrationPath)
 	require.NoError(t, err, "read real platform_organization migration")
 	testdb.ApplySQL(t, pool, string(migrationSQL))

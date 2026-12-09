@@ -9,8 +9,10 @@ import (
 
 	"awo.so/awo/api/response"
 	"awo.so/awo/audit"
+	"awo.so/awo/auth"
 	"awo.so/awo/compiler"
 	"awo.so/awo/runtime"
+	"awo.so/awo/runtime/tenant"
 )
 
 const (
@@ -70,6 +72,15 @@ func (h *HistoryHandler) Handle(c *fiber.Ctx) error {
 		}))
 	}
 
+	// Resolve the tenant this history read is scoped to. This is the only
+	// thing standing between a caller and another tenant's audit trail:
+	// platform_audit_log is RLS-free by design (ADR-018), so there is no
+	// database backstop if this is wrong or missing.
+	tenantID, herr := historyTenantID(c)
+	if herr != nil {
+		return c.Status(herr.Status).JSON(response.Wrap(herr))
+	}
+
 	// Parse optional ?limit query parameter.
 	limit := historyDefaultLimit
 	if raw := c.Query("limit"); raw != "" {
@@ -85,11 +96,12 @@ func (h *HistoryHandler) Handle(c *fiber.Ctx) error {
 		limit = n
 	}
 
-	entries, err := h.queryer.History(c.UserContext(), h.schema.QualifiedName, id, limit)
+	entries, err := h.queryer.History(c.UserContext(), tenantID, h.schema.QualifiedName, id, limit)
 	if err != nil {
 		slog.Error("history query failed",
 			"entity", h.schema.QualifiedName,
 			"record_id", id,
+			"tenant_id", tenantID,
 			"err", err,
 		)
 		return c.Status(fiber.StatusInternalServerError).JSON(response.Wrap(&runtime.BusinessError{
@@ -104,4 +116,59 @@ func (h *HistoryHandler) Handle(c *fiber.Ctx) error {
 		entries = []audit.HistoryEntry{}
 	}
 	return c.JSON(response.Success{Data: entries})
+}
+
+// historyTenantID resolves the tenant whose audit trail this request may read.
+//
+// # Why the session, not the X-Tenant-ID header
+//
+// Two tenant identities reach a handler and they are not equally trustworthy:
+//
+//   - auth.ViewerContext.TenantID() comes from the server-side session that
+//     RequireAuth validated. A caller cannot choose it.
+//   - tenant.TenantContext.TenantID comes from TenantResolver, which reads the
+//     client-supplied X-Tenant-ID header (api/middleware/tenant.go). It is
+//     verified to exist and be ACTIVE, but NOT verified to be the tenant the
+//     caller actually authenticated to — nothing in the request pipeline
+//     reconciles the two.
+//
+// Scoping an RLS-free audit read by the header would therefore hand the caller
+// the choice of whose audit log to read, re-opening the hole from the other
+// side. So the session is authoritative here.
+//
+// When both identities are present they must agree. A mismatch is not treated
+// as a routine 404: it is either a genuine attempt to read across tenants or a
+// pipeline bug, and both deserve to fail loudly and be logged. The response
+// itself stays non-disclosing.
+//
+// Fail-closed: if no authenticated viewer is present (auth middleware absent
+// or unauthenticated request) this returns 401 rather than falling back to the
+// header or to an unscoped read. An unauthenticated caller must never reach a
+// tenant's audit trail — see also the fail-closed startup checks in
+// cmd/awo/serve_impl.go, which prevent serving without auth at all.
+func historyTenantID(c *fiber.Ctx) (uuid.UUID, *runtime.BusinessError) {
+	viewer, ok := auth.TryViewerFromContext(c.UserContext())
+	if !ok || viewer == nil || viewer.TenantID() == uuid.Nil {
+		return uuid.Nil, &runtime.BusinessError{
+			Code:    "history.unauthenticated",
+			Message: "Authentication is required to read audit history.",
+			Status:  fiber.StatusUnauthorized,
+		}
+	}
+	sessionTenant := viewer.TenantID()
+
+	if tc, ok := tenant.TryFromContext(c.UserContext()); ok && tc.TenantID != sessionTenant {
+		slog.Warn("history: refused — resolved tenant does not match the authenticated session's tenant",
+			"session_tenant_id", sessionTenant,
+			"requested_tenant_id", tc.TenantID,
+			"ip", c.IP(),
+		)
+		return uuid.Nil, &runtime.BusinessError{
+			Code:    "history.forbidden",
+			Message: "Audit history is not available for this record.",
+			Status:  fiber.StatusForbidden,
+		}
+	}
+
+	return sessionTenant, nil
 }

@@ -68,7 +68,7 @@ func (h *EntityHandler) List(c *fiber.Ctx) error {
 
 	data := make([]map[string]any, len(records))
 	for i, rec := range records {
-		data[i] = recordToMap(rec)
+		data[i] = h.recordToResponse(rec)
 	}
 	return c.JSON(response.Success{
 		Data: data,
@@ -93,7 +93,7 @@ func (h *EntityHandler) Get(c *fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	return c.JSON(response.Success{Data: recordToMap(rec)})
+	return c.JSON(response.Success{Data: h.recordToResponse(rec)})
 }
 
 // Create handles POST /api/v1/entities/:entity
@@ -108,7 +108,7 @@ func (h *EntityHandler) Create(c *fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: recordToMap(created)})
+	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: h.recordToResponse(created)})
 }
 
 // Update handles PATCH /api/v1/entities/:entity/:id
@@ -129,7 +129,7 @@ func (h *EntityHandler) Update(c *fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	return c.JSON(response.Success{Data: recordToMap(updated)})
+	return c.JSON(response.Success{Data: h.recordToResponse(updated)})
 }
 
 // Delete handles DELETE /api/v1/entities/:entity/:id
@@ -347,6 +347,40 @@ func (h *EntityHandler) handleError(c *fiber.Ctx, err error) error {
 		)
 	}
 	return c.Status(status).JSON(response.Wrap(err))
+}
+
+// recordToResponse serializes a record for an API response and removes every
+// field the entity metadata marks Sensitive.
+//
+// # Why this exists
+//
+// def.FieldDef.Sensitive documents itself as excluding the field "from
+// structured logs and standard API" responses, and
+// platform/iam/migrations/001_iam_user.up.sql states that password_hash is
+// "Hidden from API responses (Sensitive=true in EntityDefinition)". Neither
+// was true: Sensitive was honoured by the audit sanitizer and the OpenAPI
+// generator, but recordToMap copied rec.Data wholesale into the response, so
+// a Sensitive field was returned to any caller authorized to read the record
+// at all. The compiled schema had carried SensitiveFields all along; nothing
+// consumed it on the response path.
+//
+// Stripping happens here, at the single serialization point shared by List,
+// Get, Create and Update, so no generated route can forget it.
+//
+// Scope, stated plainly: this is read protection for Sensitive fields. It is
+// NOT field-level authorization by role — a caller who may read the record
+// still sees every non-Sensitive field. FieldDef.Hidden remains a
+// presentation hint and is deliberately NOT treated as a security control
+// here; see its documentation in def/field.go.
+func (h *EntityHandler) recordToResponse(rec *def.EntityRecord) map[string]any {
+	m := recordToMap(rec)
+	if m == nil || h.schema == nil {
+		return m
+	}
+	for field := range h.schema.SensitiveFields {
+		delete(m, field)
+	}
+	return m
 }
 
 func recordToMap(rec *def.EntityRecord) map[string]any {

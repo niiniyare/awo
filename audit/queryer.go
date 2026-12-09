@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -23,14 +24,52 @@ type HistoryEntry struct {
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
-// Queryer retrieves audit history for a specific entity record.
+// ErrTenantRequired is returned when a history query is attempted without a
+// concrete tenant. It exists so the caller cannot accidentally turn a missing
+// tenant into an unscoped, cross-tenant query: there is deliberately no code
+// path through [Queryer] that omits the tenant predicate.
+var ErrTenantRequired = errors.New("audit: a non-nil tenant ID is required for history queries")
+
+// Queryer retrieves audit history for a specific entity record, scoped to one
+// tenant.
+//
+// # Why the tenant is an explicit parameter
+//
+// platform_audit_log is a global, RLS-free table by deliberate architectural
+// decision (ADR-018, Frozen; docs/12-audit/AUDIT_STORAGE.md §5 — "Do NOT add
+// RLS policies to platform_audit_log"). That decision assigns tenant scoping
+// for reads to the application layer: "Tenant scoping for reads is applied at
+// the application layer by the audit query handler."
+//
+// That mandated application-layer filter was never implemented. Until it was
+// added here, History filtered on (entity_name, record_id) only while its own
+// documentation claimed "RLS on the connection already restricts results to
+// the current tenant" — RLS that migration 001 explicitly DISABLEs. The result
+// was verified cross-tenant disclosure of before_data/after_data row snapshots
+// to any caller holding an entity-level read permission and a record UUID.
+//
+// The tenant is therefore a required argument rather than something read from
+// ambient context: it makes the filter impossible to forget at a call site and
+// impossible to satisfy with uuid.Nil.
+//
 // Implementations must be safe for concurrent use.
+//
+// # Cross-tenant compliance reads
+//
+// ADR-018 anticipates platform-admin compliance queries spanning tenants.
+// This interface deliberately does NOT serve them — it fails closed instead.
+// Such access must arrive as a separate, explicitly-named method with its own
+// authorization gate, so that cross-tenant reads can never be reached by the
+// ordinary per-record history route. No such caller exists today, so none is
+// provided here.
 type Queryer interface {
-	// History returns audit entries for the given entity record in
-	// chronological order (oldest first). limit 0 means no server-side limit.
-	// Uses the RLS context already set on the connection — no explicit
-	// tenant_id filter is required.
-	History(ctx context.Context, entityName string, recordID uuid.UUID, limit int) ([]HistoryEntry, error)
+	// History returns audit entries for the given entity record belonging to
+	// tenantID, in chronological order (oldest first). limit 0 means no
+	// server-side limit.
+	//
+	// tenantID must be non-nil; implementations return [ErrTenantRequired]
+	// for uuid.Nil rather than widening the query.
+	History(ctx context.Context, tenantID uuid.UUID, entityName string, recordID uuid.UUID, limit int) ([]HistoryEntry, error)
 }
 
 // NoopQueryer returns empty history without error.
@@ -38,7 +77,7 @@ type Queryer interface {
 type NoopQueryer struct{}
 
 // History implements Queryer. Always returns nil, nil.
-func (NoopQueryer) History(_ context.Context, _ string, _ uuid.UUID, _ int) ([]HistoryEntry, error) {
+func (NoopQueryer) History(_ context.Context, _ uuid.UUID, _ string, _ uuid.UUID, _ int) ([]HistoryEntry, error) {
 	return nil, nil
 }
 
@@ -57,21 +96,29 @@ func NewPoolQueryer(pool *pgxpool.Pool) *PoolQueryer {
 	return &PoolQueryer{pool: pool}
 }
 
-// History queries platform_audit_log for all entries matching (entityName,
-// recordID) ordered chronologically (oldest first).
+// History queries platform_audit_log for all entries matching
+// (tenantID, entityName, recordID) ordered chronologically (oldest first).
 //
-// RLS on the connection already restricts results to the current tenant —
-// no explicit tenant_id filter is needed or added here.
+// The tenant_id predicate is the sole enforcement boundary for this read:
+// platform_audit_log carries no RLS by design (ADR-018), so there is no
+// database-level backstop here and the predicate below is load-bearing.
+// It must never be made conditional.
 //
 // limit 0 means no LIMIT clause is added; the caller receives all matching
 // rows. Use a non-zero limit for UI pagination (default: 100, max: 500
 // enforced by the HTTP handler).
-func (q *PoolQueryer) History(ctx context.Context, entityName string, recordID uuid.UUID, limit int) ([]HistoryEntry, error) {
-	return queryHistory(ctx, q.pool, entityName, recordID, limit)
+func (q *PoolQueryer) History(ctx context.Context, tenantID uuid.UUID, entityName string, recordID uuid.UUID, limit int) ([]HistoryEntry, error) {
+	return queryHistory(ctx, q.pool, tenantID, entityName, recordID, limit)
 }
 
 // queryHistory is the shared SQL execution for all Queryer implementations.
-func queryHistory(ctx context.Context, pool *pgxpool.Pool, entityName string, recordID uuid.UUID, limit int) ([]HistoryEntry, error) {
+func queryHistory(ctx context.Context, pool *pgxpool.Pool, tenantID uuid.UUID, entityName string, recordID uuid.UUID, limit int) ([]HistoryEntry, error) {
+	// Fail closed. A nil tenant must never degrade into an unscoped query:
+	// that is precisely the shape of the disclosure this filter closes.
+	if tenantID == uuid.Nil {
+		return nil, ErrTenantRequired
+	}
+
 	query := `
 SELECT
     id,
@@ -83,15 +130,16 @@ SELECT
     after_data,
     context
 FROM platform_audit_log
-WHERE entity_name = $1
-  AND record_id   = $2
+WHERE tenant_id   = $1
+  AND entity_name = $2
+  AND record_id   = $3
 ORDER BY created_at ASC`
 
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
 
-	rows, err := pool.Query(ctx, query, entityName, recordID)
+	rows, err := pool.Query(ctx, query, tenantID, entityName, recordID)
 	if err != nil {
 		return nil, fmt.Errorf("audit.Queryer.History: query: %w", err)
 	}

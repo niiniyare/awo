@@ -26,12 +26,19 @@ import (
 
 	"awo.so/awo/migration"
 
-	// Keep in sync with cmd/migrate/main.go's blank-import list.
+	// Keep in sync with cmd/migrate/main.go's blank-import list. See that
+	// file's comment for why platform/notifications (plural) and
+	// platform/tenant's org_unit/branch are deliberately NOT registered.
 	_ "awo.so/awo/events/outbox/migrations"
 	_ "awo.so/awo/examples/expense/migrations"
 	_ "awo.so/awo/migration/bootstrap"
 	_ "awo.so/awo/platform/audit/migrations"
+	_ "awo.so/awo/platform/flags/migrations"
 	_ "awo.so/awo/platform/iam/migrations"
+	_ "awo.so/awo/platform/metadata/migrations"
+	_ "awo.so/awo/platform/organization/migrations"
+	_ "awo.so/awo/platform/registry/migrations"
+	_ "awo.so/awo/platform/settings/migrations"
 	_ "awo.so/awo/platform/tenant/migrations"
 )
 

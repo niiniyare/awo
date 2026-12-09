@@ -239,6 +239,14 @@ ALTER TABLE platform_audit_log DISABLE ROW LEVEL SECURITY;
 
 The `current_tenant_id()` function is NOT called for audit table access. Tenant scoping for reads is applied at the application layer by the audit query handler.
 
+> **Implementation status (2026-12-08):** that application-layer filter is now actually implemented. It was specified here from the start but **never written**, so `audit.queryHistory` filtered only on `(entity_name, record_id)` and disclosed other tenants' `before_data`/`after_data` snapshots to any caller holding an entity-level read permission and a record UUID (`docs/audit/TECHNICAL_DEBT.md` P0-A, verified against a real restricted role).
+>
+> The enforcement points, both of which are load-bearing because this table has no RLS backstop:
+> - `audit.Queryer.History` takes a **mandatory** `tenantID` and `queryHistory` applies `tenant_id = $1`. A `uuid.Nil` tenant returns `audit.ErrTenantRequired` rather than widening the query.
+> - `api/handler/history.go` derives that tenant from the **authenticated session viewer**, never from the client-supplied `X-Tenant-ID` header, and refuses the request when no viewer is present.
+>
+> Regression tests: `audit/queryer_tenant_pg_test.go`, `api/handler/history_tenant_security_test.go`. Cross-tenant platform-admin compliance reads are **not** served by `Queryer` — it fails closed; such access must be added as a separate, separately-authorized method.
+
 **Rationale:** RLS requires `SET LOCAL app.current_tenant_id` per connection. Cross-tenant compliance queries (platform admin viewing all tenants) would require either disabling RLS per-query or using a superuser connection — both worse than application-layer filtering.
 
 ---

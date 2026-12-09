@@ -125,6 +125,27 @@ var Definition = def.SystemDefinition{
 	},
 }
 
-func init() {
-	def.Register(&Definition)
-}
+// Definition is deliberately NOT registered yet.
+//
+// This package contains a definition and nothing else: no service, no hooks,
+// no repository wiring, no migration — and no code anywhere references it.
+// Registering it still put platform_notification into the compiled schema, which generated
+// a full set of CRUD routes plus an SDUI surface against a table that no
+// migration creates. Every one of those routes returned 500 "relation
+// platform_notification does not exist" on first use: an entity that looked
+// operational with nothing behind it.
+//
+// The missing piece is not the table, it is in-app notifications (its only action, mark_read, is a stub handler that returns an empty result and writes nothing). Generating a
+// migration alone would have produced a persistent but still non-functional
+// feature, and inventing a schema for an unimplemented capability is how
+// schema drift starts.
+//
+// So the entity is deferred explicitly rather than half-shipped. The
+// definition is kept — it is the design, and it is what the implementation
+// work will start from. To activate it: implement the module, generate the
+// migration from this definition (awo generate migrations), register it
+// here, and add it to the migrate binaries' blank-import lists.
+//
+// Tracked in docs/audit/MVP_ROADMAP.md and docs/audit/TECHNICAL_DEBT.md P0-2.
+// api/router's entity-persistence guard test fails if this is re-registered
+// without a backing table.

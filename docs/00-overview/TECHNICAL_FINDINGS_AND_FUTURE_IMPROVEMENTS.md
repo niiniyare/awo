@@ -53,17 +53,21 @@ Verified by building `examples/expense` end-to-end: a single `SystemDefinition` 
 ### A.2 Most platform modules' migrations are not wired into the real migration runner (`cmd/migrate`)
 `cmd/migrate/main.go` blank-imports exactly 4 migration packages: `events/outbox/migrations`, `migration/bootstrap`, `platform/audit/migrations`, `platform/iam/migrations`, `platform/tenant/migrations`. Checked every `platform/*` directory for a `migrations/migrations.go` (the file that calls `migration.Register`, making a module's SQL reachable by `cmd/migrate`):
 
+**RESOLVED in Phase 0 (see `docs/audit/TECHNICAL_DEBT.md` P0-2)** for `organization`, `settings`, `flags`, `metadata`, and `registry`: each now has a `migrations.go` wrapper, its SQL filenames were renumbered from the stale 14-digit timestamp convention to the 3-digit convention `migration.BuildFS` actually reads, and both `cmd/migrate/main.go` and `cmd/awo/migrate.go` blank-import it — verified by a real migration run against a freshly created, isolated throwaway database (every expected table exists, every RLS-enabled table is forced and policied, re-running is a no-op, and a full down/up round trip succeeds) and by a new regression test (`migration/platform_migration_discovery_test.go`) that fails the build if this class of gap reappears for any module. `notifications` (plural) remains deliberately unregistered — not an oversight, see Phase 0's analysis in `docs/audit/TECHNICAL_DEBT.md`: a separate, simpler package `platform/notification` (singular) already registers the live entity `cmd/server` actually serves, and the plural package's migration would create a table for an entity nothing registers today.
+
+**CORRECTION (2026-12-08, after independent review):** the "RESOLVED" banner above applies to the five modules named in it and no further. An independent check against a freshly migrated database found **four compiled, route-generating entities that still have no table at all**: `platform_notification`, `iam_audit_log`, `platform_attachment` and `platform_mail_record` (21 compiled entities, 32 tables). Each returns 500 "relation does not exist" on first use. The operator has ratified leaving the dormant plural `platform/notifications` module unregistered — its columns are incompatible with the live singular entity anyway — but that ratification does **not** resolve the live singular `platform_notification` entity's missing schema, nor the other three. See `docs/audit/TECHNICAL_DEBT.md` P0-2, which has been downgraded from RESOLVED to PARTIALLY RESOLVED accordingly.
+
 | Module | Has `migrations/*.sql`? | Has `migrations.go` (wired)? |
 |---|---|---|
 | `audit` | yes | **yes** |
 | `iam` | yes | **yes** |
 | `tenant` | yes | **yes** |
-| `organization` | yes | **no — orphaned** |
-| `settings` | yes | **no — orphaned** |
-| `flags` | yes | **no — orphaned** |
-| `metadata` | yes | **no — orphaned** |
-| `registry` | yes | **no — orphaned** |
-| `notifications` (plural) | yes | **no — orphaned** |
+| `organization` | yes | **yes — fixed in Phase 0** |
+| `settings` | yes | **yes — fixed in Phase 0** |
+| `flags` | yes | **yes — fixed in Phase 0** |
+| `metadata` | yes | **yes — fixed in Phase 0** |
+| `registry` | yes | **yes — fixed in Phase 0** |
+| `notifications` (plural) | yes | **no — exclusion RATIFIED by the operator 2026-12-08; see note above and `docs/audit/TECHNICAL_DEBT.md` P0-2** |
 | `attachment` | no migration at all | — |
 | `mail` | no migration at all | — |
 | `notification` (singular) | no migration at all | — |
@@ -160,6 +164,8 @@ Carried over from the pre-existing `tasks.md` 1.15 finding (re-confirmed present
 - **Live-execution confirmation:** with this fix in place, `POST /api/v1/auth/login` against a real, fully-migrated database **succeeded for the first time this project's history** (see §A.11 and the showcase's own DEMO.md for the full, real curl transcript).
 
 ### B.8 Demo environment used Postgres superuser credentials — RLS was silently bypassed; NOT a framework defect, but a confirmed, severe operational gap with zero framework safeguard
+
+**RESOLVED in Phase 0 (see `docs/audit/TECHNICAL_DEBT.md` P0-1):** `bootstrap.Run` now calls `validateServingRole`, which queries `pg_roles`/`pg_has_role(current_user, ..., 'MEMBER')` for `rolsuper`, `rolbypassrls`, and `rolcreaterole` — covering the connecting role itself and anything it could `SET ROLE` to, not just its own attributes — and refuses to start if any are found, closing pool and connection cleanly with a clear, actionable error. Verified against a live database: a superuser DSN, a `BYPASSRLS` role, a `CREATEROLE` role, and a role that merely has transitive membership in a `BYPASSRLS` role via `GRANT` (without `INHERIT`) are all rejected; a properly restricted role is accepted and real cross-tenant isolation holds through it (`bootstrap/role_safety_pg_test.go`, 8 subtests, all against real PostgreSQL). The narrative below is kept as the original root-cause investigation that identified this gap — it remains accurate as history, and the fix it called for now exists.
 
 - **Observable behavior:** running the live demo with `DATABASE_URL` pointed at the `admin` role (this Termux environment's own bootstrapped Postgres superuser — the same credentials `psql` had been using all session), tenant B could read and list tenant A's `business_expense` records in full, over the real HTTP API — an apparent, severe cross-tenant leak.
 - **Root cause (verified via `pg_roles`):** `admin` has `rolsuper = true`. **PostgreSQL superusers bypass RLS unconditionally, even with `FORCE ROW LEVEL SECURITY`** — this is documented Postgres behavior, not an Awo bug. Re-ran the identical test after creating a real, `LOGIN`-capable, non-superuser role (`awo_demo`, `NOSUPERUSER NOBYPASSRLS`, granted only ordinary table privileges — no different from what any real production deployment's database credentials should be) and pointing the server at it instead: **tenant isolation then worked correctly** — tenant B got a real 404 for tenant A's record and an empty list; tenant A continued to see exactly her own 2 records. This proves Awo's RLS/tenant-isolation mechanism itself is correct; the leak was 100% caused by this session's own choice of database credentials for the live demo, not by framework code.

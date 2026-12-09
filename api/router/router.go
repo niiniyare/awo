@@ -16,6 +16,9 @@
 package router
 
 import (
+	"fmt"
+	"strings"
+
 	goredis "github.com/go-redis/redis/v8"
 	"github.com/gofiber/fiber/v2"
 	pgxlib "github.com/jackc/pgx/v5/pgxpool"
@@ -46,9 +49,29 @@ type RegisterOptions struct {
 	// IAM provides session and API token validation. The interface type keeps
 	// the router decoupled from the concrete *iam.AuthService implementation,
 	// which is important for framework extraction readiness.
-	IAM     middleware.SessionValidator                // required for RequireAuth
-	Tenants driver.EntityRepository[*def.EntityRecord] // required for TenantResolver
-	Authz   auth.PolicyEvaluator                       // nil = RBAC disabled (dev/test)
+	// IAM, Tenants and Authz are the three halves of the security contract and
+	// are REQUIRED unless InsecureDisableSecurity is explicitly set. See
+	// [RegisterOptions.Validate] for why nil is no longer a silent default.
+	IAM     middleware.SessionValidator                // authentication (RequireAuth)
+	Tenants driver.EntityRepository[*def.EntityRecord] // tenant resolution + isolation
+	Authz   auth.PolicyEvaluator                       // authorization (per-route permissions)
+
+	// InsecureDisableSecurity registers every entity route with NO
+	// authentication, NO authorization and NO tenant resolution. Every request
+	// then reaches the handlers unchecked.
+	//
+	// It exists because a local sandbox against an unmigrated database is a
+	// legitimate workflow, and deleting that capability would push developers
+	// toward worse workarounds. But it must be *chosen*, never inherited from
+	// a nil field: before this existed, omitting Authz silently registered all
+	// six CRUD routes per entity with no permission check at all, and omitting
+	// IAM silently dropped authentication — a consumer could ship an entirely
+	// open API and only discover it in production.
+	//
+	// Serving entrypoints gate this behind their own explicit, two-signal
+	// development mode (AWO_ENV=development plus AWO_DEV_INSECURE_NO_AUTH),
+	// so it cannot be reached from a production configuration.
+	InsecureDisableSecurity bool
 	// Note: there is deliberately no Temporal field here (Phase 2 Step 6).
 	// EntityService never calls Temporal directly — a WorkflowTrigger firing
 	// publishes a durable workflow-start intent through EventPublisher below,
@@ -96,9 +119,67 @@ type RegisterOptions struct {
 	LinkResolver driver.LinkLabelResolver
 }
 
+// Validate enforces the router's security contract.
+//
+// # Why this is a hard error rather than a default
+//
+// Authentication, tenant resolution and authorization used to be optional:
+// each nil field simply skipped its middleware, and a nil Authz additionally
+// switched every generated CRUD route to a no-permission-check variant. The
+// failure mode was silent and total — a framework consumer who forgot one
+// field got a fully open API with no startup warning, no log line and no
+// behavioural hint until someone exercised it in production. "Fail open" is
+// never an acceptable default for an authorization gate.
+//
+// So all three are now required, and running without them must be stated out
+// loud via InsecureDisableSecurity. Validate returns one error naming every
+// missing piece, so a misconfiguration is fixed in one pass rather than
+// discovered one field at a time.
+//
+// # Public routes
+//
+// Every route Register mounts lives under /api/v1 and is protected. Routes
+// that are intentionally public — health, metrics, OpenAPI — are deliberately
+// NOT registered here; serving entrypoints mount those on the bare app, above
+// this group. That separation is the declaration: if a route is reachable
+// without credentials, it is because it was never put inside this group.
+func (o RegisterOptions) Validate() error {
+	if o.InsecureDisableSecurity {
+		return nil
+	}
+	var missing []string
+	if o.IAM == nil {
+		missing = append(missing, "IAM (authentication: no session validation would run)")
+	}
+	if o.Tenants == nil {
+		missing = append(missing, "Tenants (tenant resolution: requests would carry no tenant context)")
+	}
+	if o.Authz == nil {
+		missing = append(missing, "Authz (authorization: every CRUD route would register with no permission check)")
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"router.Register: refusing to mount an unprotected API — missing required security "+
+			"components: %s. Supply them, or set RegisterOptions.InsecureDisableSecurity "+
+			"explicitly if you really intend an unauthenticated sandbox",
+		strings.Join(missing, "; "))
+}
+
 // Register mounts the full auto-generated API onto app under /api/v1/entities/.
-// The API group has the full middleware pipeline applied (tenant→auth→ratelimit).
-func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOptions) {
+// The API group has the full middleware pipeline applied
+// (tenant→auth→tenant-identity→ratelimit).
+//
+// It returns an error when [RegisterOptions.Validate] rejects the
+// configuration. Callers MUST treat that as fatal: on error nothing is
+// mounted, and continuing would serve a schema with no routes rather than an
+// unprotected one — but the configuration bug is still real and must stop
+// startup.
+func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOptions) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
 	// Build a Redis-backed rate-limit counter.
 	var counter cache.Counter
 	if opts.Redis != nil {
@@ -116,6 +197,21 @@ func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOpti
 	}
 	if opts.IAM != nil {
 		api.Use(middleware.RequireAuth(opts.IAM, opts.AuditSigningSecret))
+	}
+	// Tenant identity reconciliation. MUST come after both TenantResolver
+	// (which derives a tenant from the client-supplied X-Tenant-ID header or
+	// subdomain) and RequireAuth (which derives one from the validated
+	// session). Until this existed nothing compared the two, while the data
+	// path used the header's value — a confirmed cross-tenant read/write
+	// bypass. See middleware.RequireTenantMatch for the full analysis.
+	//
+	// It is mounted only when both halves are present, because with either
+	// missing there is no pair to reconcile: without IAM there is no
+	// authenticated identity (the explicitly-insecure development mode, which
+	// serving entrypoints gate behind two deliberate signals), and without
+	// Tenants there is no resolved tenant at all.
+	if opts.IAM != nil && opts.Tenants != nil {
+		api.Use(middleware.RequireTenantMatch())
 	}
 	api.Use(middleware.RateLimit(counter, middleware.DefaultRateLimit))
 
@@ -212,6 +308,8 @@ func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOpti
 		uiGroup := api.Group("/ui")
 		h.Register(uiGroup)
 	}
+
+	return nil
 }
 
 // RegisterMeta mounts the Metadata API at /api/v1/meta/... on app.

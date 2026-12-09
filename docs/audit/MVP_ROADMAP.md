@@ -4,6 +4,8 @@ This roadmap is dependency-aware: phases are ordered so that nothing in a later 
 
 ---
 
+> **Long-term product direction (operator, 2026-12-08):** Frappe Framework is Awo's standing **product-capability and developer-experience reference** — not an architectural blueprint. The full capability-by-capability assessment, with each capability classified MVP-essential / MVP-enhancement / post-MVP / deliberately-excluded, lives in [`docs/audit/FRAPPE_CAPABILITY_ASSESSMENT.md`](FRAPPE_CAPABILITY_ASSESSMENT.md). It is assessment only — nothing in it is implemented or approved for implementation. Future architecture reviews, feature proposals and roadmap revisions should be checked against it.
+
 ## MVP Scope Recommendation
 
 ### MVP Core — essential capabilities required for a working framework
@@ -34,6 +36,36 @@ This roadmap is dependency-aware: phases are ordered so that nothing in a later 
 
 ## Phase 0 — Close the two P0 safety gaps
 
+> **STATUS: IMPLEMENTED AND VERIFIED 2026-12-08 — awaiting operator review. All changes are uncommitted in the working tree; nothing has been committed or pushed.**
+>
+> Delivered against `docs/superpowers/plans/2026-12-08-phase0-security-migrations.md`. Verification summary:
+> - `gofmt -l .`, `go vet ./...`, `go build ./...` — all clean.
+> - `go test ./... -count=1` with live PostgreSQL 18.7 + Redis — **no failures**.
+> - Role safety: `bootstrap/role_safety_pg_test.go`, 8/8 subtests PASS against live PostgreSQL. Live `cmd/server` boot refused with the superuser role (exit 1, actionable error) and succeeded with a restricted role (`/health/ready` → 200).
+> - Migration completeness: 11 modules registered in correct topological order, 46 migration files, `go run ./cmd/migrate up` against a brand-new database reaches `version: 40001, dirty: false`; `cmd/migrate/completeness_pg_test.go` PASSES including exhaustive RLS checks over all 14 RLS-enabled tables, idempotent re-apply, registry-derived version assertion, and a full down→up round trip.
+>
+> **Three deviations from the original Phase 0 plan, all corrections rather than scope expansion** (detail in `TECHNICAL_DEBT.md` P0-2, P0-3, P2-9):
+> 1. The plan recorded Task 2 as passing; on independent re-run it did **not** — the migration set failed to apply because `CREATE EXTENSION` is `search_path`-dependent and had leaked all four extensions into a leftover ephemeral test schema. Repaired non-destructively, and the completeness test now provisions a throwaway database rather than a schema.
+> 2. Two genuine tenant-isolation defects were found in the two migrations this phase activates — a cross-tenant **write** path into `platform_setting`'s shared system-scope rows, and a non-tenant-scoped unique constraint on `platform_custom_field`. Both fixed and pinned by regression tests. Landing the migration fix without these would have introduced both defects into every future database.
+> 3. One pre-existing test (`platform/organization/path_compute_hook_pg_test.go`) read its migration by the old hardcoded filename and broke on the rename; fixed.
+>
+> **SECURITY REMEDIATION PHASE (2026-12-08, after independent review of Phase 0):** the review did not accept Phase 0 and identified two P0 vulnerabilities and one P1 production-correctness issue, all pre-existing but adjacent to Phase 0's claims. All three are now remediated and verified, uncommitted pending operator review:
+> - **P0-A** cross-tenant audit-history disclosure — `audit/queryer.go` had no tenant predicate and relied on RLS that ADR-018 deliberately disables, and the handler performed no ownership check. Fixed by implementing the application-layer filter ADR-018 already mandated (no ADR overturned, no database object changed), with the tenant taken from the authenticated session rather than the `X-Tenant-ID` header.
+> - **P0-B** `awo serve` failed **open** — any `LoadRolePermissions` error disabled authentication, RBAC and tenant resolution and injected a platform-admin viewer. Now fails closed, with an explicit two-signal development mode that cannot be activated from a production configuration.
+> - **P1-C** `awo serve` never started the outbox relay or workflow-trigger subscriber. Both entrypoints are now consistent, verified by real event delivery through a running server.
+>
+> Also corrected in this phase: Phase 0's own P1-5 claim that "none of the RLS exemptions is a bug" (false — one was P0-A, and two of the four are dead tables whose stated protections described code that does not exist); P0-2's status, downgraded to **partially resolved** because four compiled entities still have no table; and the PostgreSQL support floor, now ratified at **15+** with CI testing 15 and 16. The dormant plural `platform/notifications` exclusion is **operator-ratified**; the live singular `platform_notification` entity's missing schema remains open.
+>
+> **MVP HARDENING SPRINT 1 (2026-12-08):** authorized after the acceptance review returned NOT READY. All of Packages 1 and 2 are implemented and verified; nothing is committed.
+> - **P0-D / P1-7 cross-tenant bypass CLOSED.** Confirmed exploitable first (a tenant-A user with an ordinary role performed full CRUD on tenant B via `X-Tenant-ID`, verified in database rows, including deleting tenant B's record), then fixed centrally by `api/middleware.RequireTenantMatch`. Platform-admin is not exempt. Proven meaningful: disabling the middleware makes all six cross-tenant subtests fail with the original exploit evidence.
+> - **P0-E audit CLOSED.** Audit was flag-disabled by default, deferring to a legacy path ADR-019 had deleted — so a fresh install recorded nothing. Migration `003_enable_unified_audit` completes ADR-019 Phase 3. Enabling it exposed a second, latent bug: `TransactionalWriter` JSON-encoded `changed_fields` into a `text[]` column, which would have made **every audited UPDATE return 500**. Both fixed and tested.
+> - **P1-2 router footgun CLOSED.** `router.Register` returns an error and requires `IAM`, `Tenants` and `Authz`; running unprotected needs an explicit `InsecureDisableSecurity`.
+> - **P0-2 entity completeness CLOSED.** All four table-less entities resolved (`iam_audit_log` de-registered per ADR-019's own consequence; the other three deferred explicitly), plus a structural guard test so the class cannot return. 17 entities, 32 tables, zero missing.
+> - **P1-6 field permissions CLOSED.** `ReadOnly` enforced in the pipeline (422), `Sensitive` actually withheld from responses (it never was, despite its own documentation and IAM's migration comment), `Hidden` documented as presentation-only.
+> - **Baseline documented:** `docs/audit/MVP_CAPABILITY_BASELINE.md` and `docs/audit/MVP_ACCEPTANCE_SCENARIO.md`. The three remaining MVP-essential gaps are SDUI completeness, **document lifecycle** (still zero `docstatus` matches), and generator-authoritative schema.
+>
+> **Scope held:** `platform/notifications` (plural) and `platform/tenant`'s `org_unit`/`branch` remain deliberately unregistered and untouched. Phases 1–3 below are untouched. Two new open items were recorded rather than fixed: `P1-5` (four table families rely on application code, not RLS, for isolation) and `P2-9` (the `CREATE EXTENSION`/`search_path` hazard in the already-applied bootstrap migration). Neither blocked Phase 0.
+
 **Objective:** Make the framework safe to run multi-tenant, and make every documented platform module actually functional against a freshly migrated database. Nothing else in this roadmap should ship before this phase, since both gaps are silent (no error surfaces today) and security-relevant.
 
 **Features / components:**
@@ -50,7 +82,7 @@ This roadmap is dependency-aware: phases are ordered so that nothing in a later 
 
 **Acceptance criteria:**
 - Re-running this audit's exact empirical test (connect as the configured role, attempt cross-tenant read/write) against a corrected setup either fails to connect (safeguard triggered) or correctly denies cross-tenant access.
-- `\dt` on a freshly migrated test database shows `platform_organization`, `platform_setting`, `platform_custom_field` (or equivalent), `platform_tenant_module`, `platform_flag_tenant_override`, `platform_org_unit`, `platform_branch`, and any other currently-missing tables for the six affected modules.
+- `\dt` on a freshly migrated test database shows `platform_organization`, `platform_setting`, `platform_custom_field` (or equivalent), `platform_tenant_module`, `platform_flag_tenant_override`, `platform_module`, `platform_org_type`, `platform_org_assignment`, and any other currently-missing tables for the affected modules. **Corrected 2026-12-08:** this criterion originally also listed `platform_org_unit` and `platform_branch`. Those are retired — `platform_organization` is their documented successor and the repository contains zero Go references to either — so they are deliberately *not* expected to exist, and resurrecting them would reintroduce a dead data model. `cmd/migrate/completeness_pg_test.go` asserts the corrected list.
 
 **Tests required:** A new unit/integration test asserting the startup role-safety check fires correctly for both a superuser and a restricted role; a CI step that migrates a clean database and asserts every `platform/*/migrations/*.sql` file's target table exists afterward (this single check would have caught P0-2 immediately).
 

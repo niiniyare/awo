@@ -39,3 +39,4 @@ pgdata/
 .env.local
 /bin
 /build
+web/node_modules

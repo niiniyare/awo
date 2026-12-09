@@ -831,12 +831,29 @@ func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) er
 //     reinterpreted as "run the query for every tenant."
 //
 // This never trusts a caller-supplied tenant ID from request/record data —
-// it only ever uses tenant.TryFromContext(ctx), the same authenticated
-// context source WithTx already trusts. RLS remains the sole security
-// boundary; this method only ensures the GUC RLS reads is actually set
-// before the query that depends on it runs, on the same connection, within
-// the same transaction — it does not add, remove, or duplicate any
-// tenant_id predicate of its own.
+// it only ever uses tenant.TryFromContext(ctx), the same context source
+// WithTx uses. RLS remains the sole security boundary; this method only
+// ensures the GUC RLS reads is actually set before the query that depends on
+// it runs, on the same connection, within the same transaction — it does not
+// add, remove, or duplicate any tenant_id predicate of its own.
+//
+// CORRECTION: an earlier version of this comment called tenant.TenantContext
+// "the same authenticated context source". That was false and the false
+// premise mattered. TenantResolver builds TenantContext from the
+// client-supplied X-Tenant-ID header or subdomain and verifies only that the
+// tenant exists and is ACTIVE — never that the caller belongs to it. Nothing
+// reconciled it against the session's tenant, so a user holding an ordinary
+// role in one tenant could read and write another tenant's rows by changing
+// one header, with RLS faithfully enforcing the attacker's chosen tenant.
+//
+// That reconciliation now exists in api/middleware.RequireTenantMatch, which
+// runs in the shared /api/v1 chain and rejects any request whose resolved
+// tenant differs from its authenticated session tenant. So TenantContext IS
+// authenticated for requests that arrive through that chain — but it is
+// authenticated *there*, not here. Any caller that constructs a
+// TenantContext outside that middleware (a background job, a test, a future
+// entrypoint) is responsible for its provenance; this method cannot tell the
+// difference and does not try to.
 func (r *Repository) withReadTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	return withTenantReadTx(ctx, r.pool, fn)
 }

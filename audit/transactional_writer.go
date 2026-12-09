@@ -91,6 +91,26 @@ func (w *TransactionalWriter) WithFlagLoader(loader FlagLoader) *TransactionalWr
 	return w
 }
 
+// IsEnabled reports whether this writer will actually persist audit records,
+// resolving the feature flag on first use exactly as [Write] does.
+//
+// It exists so "audit is silently off" is an observable condition rather than
+// something only discoverable by noticing platform_audit_log stays empty.
+// Health checks, startup diagnostics and tests can assert on it.
+//
+// Calling it does not change Write's behavior: both share one sync.Once, so
+// the flag is still read exactly once per writer.
+func (w *TransactionalWriter) IsEnabled(ctx context.Context) bool {
+	w.flagOnce.Do(func() {
+		if w.flagLoader == nil {
+			w.flagEnabled = true
+			return
+		}
+		w.flagEnabled = w.flagLoader(ctx)
+	})
+	return w.flagEnabled
+}
+
 // Write inserts record into platform_audit_log.
 //
 // Before inserting, Write:
@@ -120,11 +140,30 @@ func (w *TransactionalWriter) Write(ctx context.Context, record AuditRecord) err
 		}
 		w.flagEnabled = w.flagLoader(ctx)
 		if !w.flagEnabled {
-			slog.WarnContext(ctx, "audit: unified audit disabled by feature flag (platform_audit_config)")
+			// Logged at ERROR, not WARN. When this flag was introduced, "off"
+			// meant "the legacy audit path is authoritative" — a safe state.
+			// ADR-019 removed that legacy path, so "off" now means no audit
+			// record is written anywhere, by any component. That is a
+			// security-relevant operating condition, not a configuration
+			// detail, and it must be visible in the logs of any deployment
+			// running that way. Migration 003 enables the flag by default, so
+			// reaching this branch means either a deliberate operator choice
+			// or a database that has not been fully migrated.
+			slog.ErrorContext(ctx,
+				"audit: NO AUDIT RECORDS WILL BE WRITTEN — the unified audit system is disabled "+
+					"by feature flag 'feature.unified_audit.enabled' in platform_audit_config. "+
+					"There is no legacy audit fallback (removed by ADR-019): mutations, logins and "+
+					"security events are all going unrecorded. Enable with: UPDATE "+
+					"platform_audit_config SET value='true' WHERE key='feature.unified_audit.enabled'; "+
+					"or apply migration 003_enable_unified_audit")
 		}
 	})
 	if !w.flagEnabled {
-		return nil // ADR-019 Phase 2 no-op — legacy system remains authoritative
+		// Explicitly disabled: write nothing. The caller is not told, because
+		// a mutation must not fail because auditing is off — but the condition
+		// was logged loudly once above, and IsEnabled() exposes it for health
+		// and diagnostic surfaces.
+		return nil
 	}
 
 	if err := record.Validate(); err != nil {
@@ -176,10 +215,27 @@ func (w *TransactionalWriter) Write(ctx context.Context, record AuditRecord) err
 	if err != nil {
 		return errorf("audit: marshal ComplianceFlags: %w", err)
 	}
-	changedFieldsJSON, err := marshalNullable(record.ChangedFields)
-	if err != nil {
-		return errorf("audit: marshal ChangedFields: %w", err)
-	}
+	// platform_audit_log.changed_fields is a PostgreSQL text[] column, not
+	// jsonb (see platform/audit/migrations/001_platform_audit_log.up.sql).
+	// It must therefore be passed as a Go slice for pgx to encode as an
+	// array — JSON-encoding it produces the literal `["label"]`, which
+	// PostgreSQL rejects with:
+	//
+	//   malformed array literal: "["label"]"
+	//   DETAIL: "[" must introduce explicitly-specified array dimensions.
+	//
+	// This was previously marshalNullable (JSON), which made every audit
+	// write that had changed fields — i.e. every UPDATE — fail. The failure
+	// aborted the enclosing transaction, so the originating mutation itself
+	// returned 500 ("commit unexpectedly resulted in rollback"). It went
+	// unnoticed because the unified-audit feature flag was seeded disabled,
+	// turning Write into a no-op before this code was ever reached; enabling
+	// audit by default (migration 003) exposed it immediately. Creates and
+	// deletes were unaffected because they carry no changed fields.
+	//
+	// changedFieldsArray is the same helper PostgresWriter already used
+	// correctly for this column, so both writers now encode it identically.
+	changedFieldsArg := changedFieldsArray(record.ChangedFields)
 
 	actorID := record.ActorID()
 	saID := record.ServiceAccountID()
@@ -225,7 +281,7 @@ INSERT INTO platform_audit_log (
 		record.EntityName, nullableUUID(record.RecordID), string(record.Operation),
 		actorIDArg, saIDArg, systemActorArg,
 		nullableString(record.IPAddress), nullableString(record.SessionID),
-		beforeJSON, afterJSON, changedFieldsJSON,
+		beforeJSON, afterJSON, changedFieldsArg,
 		string(record.EventCategory), string(record.Severity), record.RiskScore, complianceJSON,
 		contextJSON, record.CreatedAt,
 	}

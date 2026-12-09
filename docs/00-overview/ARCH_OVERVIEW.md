@@ -74,7 +74,7 @@ Module authors declare. The framework executes.
 |-----------|-----------|-------|
 | Language | Go | Minimum version: 1.22 |
 | HTTP server | Fiber v2 | Fasthttp-based |
-| Database | PostgreSQL 15+ | pgx/v5 driver |
+| Database | PostgreSQL 15+ | pgx/v5 driver. **15 is the supported minimum** (ratified 2026-12-08). CI tests 15 and 16; 18 is additionally verified on the maintainer environment. PostgreSQL 14 is NOT supported. |
 | Connection pooling | PgBouncer | **Must be in transaction mode** |
 | Session store | Redis 7+ | All cache, sessions, rate limiting |
 | Workflows | Temporal | Durable orchestration |

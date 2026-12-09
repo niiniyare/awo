@@ -92,10 +92,31 @@ type FieldDef struct {
 	Validators []FieldValidator
 
 	// Hidden removes this field from SDUI list and form views while keeping it
-	// accessible via the API. Use for internal bookkeeping fields.
+	// fully accessible via the API. Use for internal bookkeeping fields.
+	//
+	// PRESENTATION ONLY — NOT A SECURITY CONTROL. A hidden field is still
+	// returned in API responses and still writable. Hiding something in a
+	// server-driven UI makes it very natural to assume the server also
+	// withholds it; it does not, and a review found that assumption recorded
+	// as fact. To actually withhold a field from responses use [Sensitive];
+	// to make it unwritable use [ReadOnly]; to freeze it after creation use
+	// [Immutable]. Each of those is enforced server-side. This is not.
 	Hidden bool
 
-	// ReadOnly renders the field as read-only in SDUI edit views.
+	// ReadOnly means the field cannot be set through the API — not on create,
+	// not on update. It is for server-managed values: timestamps an action
+	// writes, state a hook derives, counters the framework allocates.
+	//
+	// ENFORCED SERVER-SIDE. A request supplying a value for a ReadOnly field
+	// is rejected with a 422 naming the field (runtime.rejectReadOnlyWrites,
+	// applied in the pipeline so every mutation path is covered — generated
+	// CRUD, batch, and action handlers alike). It previously only rendered
+	// the field read-only in SDUI edit views, which left it writable by any
+	// caller that bypassed the generated form.
+	//
+	// Framework and application code may still write the field: the check
+	// inspects the *caller's input*, so defaults, naming series, hooks and
+	// action handlers are unaffected.
 	ReadOnly bool
 
 	// ── AMIS expression fields ────────────────────────────────────────────────

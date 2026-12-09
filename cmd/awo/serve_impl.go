@@ -28,6 +28,7 @@ import (
 	contribredis "awo.so/awo/contrib/redis"
 	"awo.so/awo/def"
 	"awo.so/awo/driver"
+	"awo.so/awo/events"
 	"awo.so/awo/events/outbox"
 	"awo.so/awo/observability/health"
 	"awo.so/awo/observability/metrics"
@@ -39,6 +40,7 @@ import (
 	sdui_layout "awo.so/awo/sdui/layout"
 	sdui_renderer "awo.so/awo/sdui/renderer"
 	sdui_validation "awo.so/awo/sdui/validation"
+	"awo.so/awo/workflow"
 
 	// Platform module init() calls.
 	_ "awo.so/awo/platform/audit"
@@ -114,6 +116,19 @@ func startServer(cfg ServeConfig) error {
 	}
 	if cfg.Redis == "" {
 		return fmt.Errorf("--redis or REDIS_URL is required")
+	}
+
+	// Resolve the security posture before touching any infrastructure, so a
+	// dangerous or ambiguous configuration fails immediately and cheaply
+	// rather than after a database connection has been established.
+	secMode, modeErr := resolveServeSecurityMode(osGetenv)
+	if modeErr != nil {
+		return fmt.Errorf("serve: security configuration: %w", modeErr)
+	}
+	if secMode.InsecureNoAuth {
+		slog.Error("INSECURE DEVELOPMENT MODE: authentication, RBAC and tenant resolution are DISABLED; " +
+			"every request runs as platform-admin. Never use this for real data. " +
+			"(" + envAwoEnv + "=" + envValueDevelopment + " and " + envDevInsecureNoAuth + "=true)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -192,14 +207,6 @@ func startServer(cfg ServeConfig) error {
 	}
 	tenantRepo := contrib.NewRepository(pool, tenantSchema)
 
-	// FIX: outbox relay disabled until events_outbox migration is applied.
-	// relay := outbox.New(pool)
-	// go func() {
-	// 	if rErr := relay.Start(ctx); rErr != nil && ctx.Err() == nil {
-	// 		slog.Error("outbox relay stopped", "err", rErr)
-	// 	}
-	// }()
-
 	// Build Fiber app.
 	app := fiber.New(fiber.Config{
 		DisableStartupMessage: true,
@@ -224,21 +231,50 @@ func startServer(cfg ServeConfig) error {
 		return c.JSON(openapi.Generate(result.Schema, ""))
 	})
 
-	// Load RBAC policy. Degrade gracefully when IAM tables don't exist yet
-	// (pre-migration dev environment). When tables are missing, disable both
-	// RBAC and auth middleware so the UI is immediately accessible.
+	// Load the RBAC policy and build the authorization evaluator.
+	//
+	// FAIL CLOSED. This block previously degraded to unauthenticated,
+	// platform-admin-for-everyone operation on ANY error from
+	// LoadRolePermissions — a missing table, a permission-denied on
+	// iam_role_permissions, a statement timeout, a transient connection blip.
+	// That silently disabled RequireAuth, left opts.Authz nil (which makes
+	// api/router register every route with no permission check), skipped
+	// TenantResolver, and injected a platform-admin viewer into every request.
+	// A single transient database error could open a production server, and
+	// bootstrap.validateServingRole could not help because the database role
+	// itself was valid.
+	//
+	// Now a security-initialization failure aborts startup. Only the explicit,
+	// two-signal development mode (see resolveServeSecurityMode) may serve
+	// without authentication, and it can never be reached from a production
+	// configuration.
 	var evaluator auth.PolicyEvaluator
 	var iamAuth middleware.SessionValidator
-	rolePerms, err := iamModule.Auth.LoadRolePermissions(ctx)
-	if err != nil {
-		slog.Warn("auth+RBAC disabled — IAM tables not found (run migrations to enable)",
-			"err", err)
-		// iamAuth stays nil → RequireAuth middleware skipped → UI accessible without login
-	} else {
+	rolePerms, permErr := iamModule.Auth.LoadRolePermissions(ctx)
+	switch {
+	case permErr != nil && !secMode.InsecureNoAuth:
+		// The error is deliberately not interpreted. "IAM tables are missing"
+		// is indistinguishable here from "the serving role lacks SELECT on
+		// iam_role_permissions" or "the query timed out", and guessing is how
+		// the original fail-open behaviour was justified.
+		return fmt.Errorf(
+			"serve: cannot load the RBAC role-permission mapping, so authorization cannot be enforced: %w\n"+
+				"Refusing to start rather than serving unauthenticated requests.\n"+
+				"  - If the schema is not migrated yet, run: awo migrate up (with the migration role's DATABASE_URL)\n"+
+				"  - If the serving role lacks privileges, grant SELECT on iam_role_permissions (see README.md)\n"+
+				"  - For a local sandbox with no auth, set %s=%s and %s=true",
+			permErr, envAwoEnv, envValueDevelopment, envDevInsecureNoAuth)
+
+	case permErr != nil:
+		// Explicit insecure development mode, already logged loudly above.
+		slog.Error("insecure development mode: proceeding without RBAC because the role-permission "+
+			"mapping could not be loaded", "err", permErr)
+
+	default:
 		iamAuth = iamModule.Auth
 		evaluator, err = auth.NewCasbinEvaluator(result.Schema.CapabilityGrants, rolePerms)
 		if err != nil {
-			return fmt.Errorf("casbin evaluator: %w", err)
+			return fmt.Errorf("serve: casbin evaluator init failed, authorization cannot be enforced: %w", err)
 		}
 	}
 
@@ -258,7 +294,39 @@ func startServer(cfg ServeConfig) error {
 			defer temporalClient.Close()
 			slog.Info("temporal client connected", "host", temporalHost)
 		}
+	} else {
+		slog.Info("TEMPORAL_HOST not set; running in degraded mode (no workflow dispatch)")
 	}
+
+	// Outbox relay — delivers domain events from the transactional outbox,
+	// including workflow-start intents (events.EventWorkflowTriggerFired).
+	//
+	// This was previously commented out here with the note "disabled until
+	// events_outbox migration is applied". That dependency is satisfied: the
+	// outbox module registers its migration (events/outbox/migrations,
+	// priority 5) and both migrate binaries blank-import it, so events_outbox
+	// exists on any migrated database. Leaving it disabled meant `awo serve` —
+	// the entrypoint README.md recommends — silently accumulated outbox rows
+	// and never dispatched a workflow trigger, while cmd/server did both.
+	// The Temporal client dialled above was also assigned and then never used.
+	//
+	// Exactly one relay is constructed per process, here. workflowExecutor is
+	// workflow.NoopExecutor{} in degraded mode, so dispatch then fails with
+	// workflow.ErrWorkflowUnavailable — an ordinary retry/dead-letter-eligible
+	// error, not a panic or a silent drop. The relay's own Start loop returns
+	// on ctx.Done(), and ctx is the signal-cancelled context, so SIGINT/SIGTERM
+	// stops it before bootstrap.Shutdown closes the pool.
+	var workflowExecutor workflow.WorkflowExecutor = workflow.NoopExecutor{}
+	if temporalClient != nil {
+		workflowExecutor = workflow.NewTemporalExecutor(temporalClient)
+	}
+	relay := outbox.New(pool)
+	relay.Subscribe(events.EventWorkflowTriggerFired, outbox.NewWorkflowTriggerSubscriber(workflowExecutor))
+	go func() {
+		if rErr := relay.Start(ctx); rErr != nil && ctx.Err() == nil {
+			slog.Error("outbox relay stopped unexpectedly", "err", rErr)
+		}
+	}()
 
 	sduiEng := sdui_engine.New(sdui_engine.Options{
 		Generator: sdui_generator.New(),
@@ -271,11 +339,37 @@ func startServer(cfg ServeConfig) error {
 		Cache:             serveSDUICache(result.Redis),
 	})
 
-	// In dev mode (iamAuth == nil), inject a platform-admin dev viewer into
-	// every request so ViewerFromContext() doesn't panic in handlers.
-	// Also skip TenantResolver — no tenant table yet.
+	// Final fail-closed gate before any route is registered.
+	//
+	// Every security-critical component must be present unless insecure
+	// development mode was explicitly requested. Checking here — rather than
+	// trusting the branches above — means a future edit that forgets to set
+	// one of these cannot quietly produce an open server: it stops startup.
+	if !secMode.InsecureNoAuth {
+		var missing []string
+		if iamAuth == nil {
+			missing = append(missing, "authentication middleware (RequireAuth)")
+		}
+		if evaluator == nil {
+			missing = append(missing, "RBAC evaluator (routes would register with no permission check)")
+		}
+		if tenantRepo == nil {
+			missing = append(missing, "tenant resolver repository (tenant isolation would not be established)")
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf(
+				"serve: refusing to start — these security components are not initialized: %s. "+
+					"Serving without them would expose every route unauthenticated",
+				strings.Join(missing, "; "))
+		}
+	}
+
+	// Insecure development mode injects a platform-admin viewer into every
+	// request so ViewerFromContext() does not panic in handlers, and skips
+	// TenantResolver (there may be no tenant table yet). Unreachable from a
+	// production configuration — see resolveServeSecurityMode.
 	var tenants driver.EntityRepository[*def.EntityRecord]
-	if iamAuth != nil {
+	if !secMode.InsecureNoAuth {
 		tenants = tenantRepo
 	} else {
 		// uuid.Nil fails GeneratorContext.Validate(). Use a stable non-nil dev UUID.
@@ -288,7 +382,7 @@ func startServer(cfg ServeConfig) error {
 		slog.Warn("dev mode: all requests run as platform-admin (no auth)")
 	}
 
-	router.Register(app, result.Schema, router.RegisterOptions{
+	if rErr := router.Register(app, result.Schema, router.RegisterOptions{
 		Pool:               pool,
 		Redis:              result.Redis,
 		IAM:                iamAuth,
@@ -299,7 +393,14 @@ func startServer(cfg ServeConfig) error {
 		SDUIEngine:         sduiEng,
 		EventPublisher:     outbox.NewWriter(pool),
 		LinkResolver:       contrib.NewLinkResolver(pool),
-	})
+		// Stated explicitly rather than inferred from the nil IAM/Authz/Tenants
+		// above: the router now refuses to mount an unprotected API unless the
+		// caller says so. secMode.InsecureNoAuth is itself reachable only via
+		// two deliberate environment signals (see resolveServeSecurityMode).
+		InsecureDisableSecurity: secMode.InsecureNoAuth,
+	}); rErr != nil {
+		return fmt.Errorf("serve: %w", rErr)
+	}
 
 	// Showcase frontend assets — embedded at compile time, not read from a
 	// runtime, cwd-relative path. See web_assets.go and

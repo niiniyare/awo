@@ -315,7 +315,10 @@ func main() {
 	})
 
 	// CRUD routes for all registered entities — full middleware pipeline applied inside.
-	router.Register(app, result.Schema, router.RegisterOptions{
+	// Fatal on error: router.Register refuses to mount an unprotected API, and
+	// a configuration bug that would have produced one must stop startup
+	// rather than serve a routeless schema.
+	if err := router.Register(app, result.Schema, router.RegisterOptions{
 		Pool:               result.Pool,
 		Redis:              result.Redis,
 		IAM:                iamModule.Auth,
@@ -326,7 +329,10 @@ func main() {
 		SDUIEngine:         sduiEng,
 		EventPublisher:     outbox.NewWriter(result.Pool),
 		LinkResolver:       contrib.NewLinkResolver(result.Pool),
-	})
+	}); err != nil {
+		slog.Error("router registration failed", "err", err)
+		os.Exit(1)
+	}
 
 	// Static file serving — amis SDK assets.
 	// Serve /static/* from awo/web/static/ relative to the binary working dir.

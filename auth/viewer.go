@@ -76,6 +76,27 @@ func ViewerFromContext(ctx context.Context) ViewerContext {
 	return v
 }
 
+// TryViewerFromContext extracts the ViewerContext from ctx without panicking,
+// returning (nil, false) when it is absent. It mirrors
+// [awo.so/awo/runtime/tenant.TryFromContext].
+//
+// [ViewerFromContext]'s panic remains the right default for ordinary handlers:
+// absence there means the middleware guarantee was violated, and failing loudly
+// in development beats a silent authorization bypass in production (ADR-002).
+//
+// This variant exists for the narrow case of a security decision that must
+// render an explicit, testable denial rather than a panic — for example an
+// audit-history read, where "no authenticated viewer" has to become a clean
+// 401 that a regression test can assert on. Use it only where the absent case
+// is handled by denying access; never to make a missing viewer survivable.
+func TryViewerFromContext(ctx context.Context) (ViewerContext, bool) {
+	v, ok := ctx.Value(viewerKey{}).(ViewerContext)
+	if !ok {
+		return nil, false
+	}
+	return v, true
+}
+
 // DefaultViewer is the concrete ViewerContext constructed from a Session.
 // It is constructed once per request by the session middleware and is
 // immutable for the lifetime of the request.

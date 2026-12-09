@@ -47,11 +47,22 @@ jobs:
           diff -u /tmp/go.sum.orig go.sum
 
   test:
-    name: go test (unit + PostgreSQL + Redis integration)
+    # PostgreSQL 15 is Awo's declared supported minimum (see
+    # docs/00-overview/ARCH_OVERVIEW.md). 15 is tested so the floor is a
+    # verified claim rather than an assumption; 16 remains the primary
+    # version. bootstrap.validateServingRole relies only on
+    # pg_has_role(..., 'MEMBER'), which predates 15 — the 16+-only 'SET'
+    # privilege type is deliberately not used — so both versions exercise the
+    # same code path with no compatibility shims.
+    name: go test (PostgreSQL ${{ matrix.postgres }} + Redis integration)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "16"]
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: admin
           POSTGRES_PASSWORD: admin
@@ -86,6 +97,8 @@ jobs:
       - name: coverage summary (reported, not gated — see tasks.md Phase 9)
         run: go tool cover -func=coverage.out | tail -1
       - uses: actions/upload-artifact@v4
+        # One upload only: a matrix would otherwise race on the artifact name.
+        if: matrix.postgres == '16'
         with:
           name: coverage
           path: coverage.out

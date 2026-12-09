@@ -280,8 +280,8 @@ type EntitySchema struct {
 
 	// HasAudit is true when the framework writes audit records for mutations
 	// to this entity (def.EntityDefinition.AllowAudit()). The generator emits
-	// a NodeActivity timeline in detail view when true, querying the iam
-	// audit_log entity's own SDUI list endpoint filtered to this record.
+	// a NodeActivity timeline in detail view when true, reading the record's
+	// own tenant-scoped audit-history endpoint at {DetailURL}/history.
 	HasAudit bool
 }
 
@@ -745,14 +745,28 @@ func (g *EntityGenerator) buildDetail(schema EntitySchema, ctx sduictx.Generator
 	pageChildren = append(pageChildren, detailForm)
 
 	// Activity/audit timeline — auto-emitted when the framework audits
-	// mutations to this entity. Queries the iam audit_log entity's own SDUI
-	// list endpoint, filtered to this entity and record.
-	if schema.HasAudit {
+	// mutations to this entity. Reads the record's own audit-history endpoint,
+	// GET {module}/{resource}/{id}/history, which api/router registers for
+	// every entity with AllowAudit: true.
+	//
+	// This previously pointed at "/api/v1/ui/iam/audit_log?filter[...]", which
+	// was wrong three times over:
+	//   - /api/v1/ui/... is an SDUI *schema* endpoint. It returns a page
+	//     definition, not rows, so a timeline bound to it could never render
+	//     audit entries.
+	//   - iam_audit_log no longer exists. ADR-019 retired it in favour of the
+	//     unified platform_audit_log and its registration was removed, so the
+	//     URL resolves to no entity at all.
+	//   - audit reads must be tenant-scoped by the server. The history
+	//     endpoint derives its tenant from the authenticated session and
+	//     applies an explicit tenant_id predicate (audit.queryHistory); a
+	//     filtered list over a global audit entity would not have.
+	if schema.HasAudit && schema.DetailURL != "" {
 		pageChildren = append(pageChildren, &widget.Node{
 			Kind:  widget.NodeActivity,
 			Label: "Activity",
 			DataSource: &widget.DataSource{
-				URL:    "/api/v1/ui/iam/audit_log?filter[entity_name][eq]=" + schema.Name + "&filter[record_id][eq]=${id}",
+				URL:    schema.DetailURL + "/history",
 				Method: "GET",
 			},
 		})
@@ -1379,6 +1393,39 @@ func fieldTypeToNodeKind(fieldType string, f FieldDef) widget.NodeKind {
 			return widget.NodeLookup
 		}
 		return widget.NodeSelect
+	case "link_list":
+		// A many-reference field. The compiler already builds a CompiledLookup
+		// for FieldTypeLinkList with Multiple: true, and sdui/adapt wires it
+		// into DataSource — so the search endpoint, value field and label field
+		// are all available here. Without this case the field fell through to
+		// the default and rendered as a plain text input, which is the defect
+		// the MVP audit recorded: a relationship field that accepted arbitrary
+		// typed text instead of letting the user pick existing records.
+		if f.DataSource != nil {
+			return widget.NodeMultiSelect
+		}
+		// No lookup resolved (an unresolvable LinkTarget). Fall back to a
+		// multi-select with no source rather than a free-text input: an empty
+		// picker is honest, a text box invites arbitrary identifiers.
+		return widget.NodeMultiSelect
+	case "dynamic_link":
+		// A polymorphic reference (link_type + link_name): the target entity is
+		// determined at runtime, so there is no single search endpoint to point
+		// a picker at, and the compiler deliberately builds no CompiledLookup
+		// for it (compiler/schema.go phase 2.5 covers Link and LinkList only).
+		//
+		// It previously fell through to the default and rendered as an editable
+		// text input — a field that accepts any identifier for any entity, with
+		// the only validation being whatever the server happens to do with it.
+		// That is precisely what must not ship.
+		//
+		// Until the metadata model can express a dynamic link's permitted
+		// target set (see the dependency recorded in
+		// docs/audit/MVP_CAPABILITY_BASELINE.md), the safe rendering is
+		// read-only: the stored reference is displayed, and editing it through
+		// a generated form is not offered. NodeStatic is non-input, so no value
+		// is submitted at all.
+		return widget.NodeStaticText
 	case "tree_link":
 		return widget.NodeTreeSelect
 	case "date":
@@ -1422,6 +1469,11 @@ func fieldTypeToColumnNodeKind(fieldType string, f FieldDef) widget.NodeKind {
 		return widget.NodeSelect
 	case "multi_select", "link", "tree_link":
 		return widget.NodeSelect
+	case "link_list", "dynamic_link":
+		// Excluded from list columns by isListable, so this is only reached if
+		// a caller forces the column. Plain text is the correct read-only
+		// column rendering for a multi-value or polymorphic reference.
+		return widget.NodeText
 	case "file", "image", "attach":
 		return widget.NodeFileUpload
 	default:

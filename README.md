@@ -31,6 +31,55 @@ go vet ./...
 gofmt -l .   # must print nothing
 ```
 
+## Database roles: migration vs. serving
+
+Awo needs **two different PostgreSQL roles**, never one:
+
+- **A migration role** — runs `cmd/migrate`/`awo migrate` against the database. May be a superuser or the database owner; it only ever runs DDL, never serves tenant traffic.
+- **A restricted serving role** — runs `cmd/server`/`awo serve`. **Must not be a superuser, `BYPASSRLS`, or `CREATEROLE`** — any of those bypasses Row Level Security entirely, and `FORCE ROW LEVEL SECURITY` cannot stop it (this is PostgreSQL behavior, not an Awo limitation). The server enforces this at startup: if `DATABASE_URL` resolves to a role that can bypass RLS — directly, or via any role membership it could `SET ROLE` to — it refuses to start and logs exactly which role and which attribute made it unsafe, rather than serving requests with tenant isolation silently defeated.
+
+Create the serving role once per database, after running migrations with the privileged role:
+
+```sql
+-- Run as the migration role, after `awo migrate up` has created the schema.
+CREATE ROLE awo_serve LOGIN PASSWORD '<a-real-secret>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO awo_serve;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO awo_serve;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO awo_serve;
+-- So tables/functions added by future migrations are covered automatically:
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO awo_serve;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO awo_serve;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO awo_serve;
+```
+
+Then use **different `DATABASE_URL` values for different invocations** — the privileged role when running migrations, the restricted role when running the server:
+
+```bash
+# Running migrations:
+DATABASE_URL="postgres://admin:admin@localhost:5432/awo?sslmode=disable" awo migrate up
+
+# Running the server — note the different role:
+DATABASE_URL="postgres://awo_serve:<a-real-secret>@localhost:5432/awo?sslmode=disable" awo serve
+```
+
+If you point `cmd/server`/`awo serve` at the migration role by mistake, it will not start — the startup check (`bootstrap.validateServingRole`) catches it and tells you why.
+
+The serving role needs `SELECT` on `iam_role_permissions`; the grants above cover it. **If it cannot read that table, the server refuses to start** rather than serving unauthenticated requests. Both supported entrypoints (`awo serve` and `cmd/server`) fail closed on any security-initialization failure — a missing RBAC mapping, an unbuildable authorization evaluator, or absent authentication or tenant resolution.
+
+### Running without authentication (local sandboxes only)
+
+For a throwaway local environment with no real data — for example, before migrations have been applied — you can run with authentication, RBAC and tenant resolution disabled. **Every request then runs as platform-admin.** It requires two deliberate signals:
+
+```bash
+AWO_ENV=development AWO_DEV_INSECURE_NO_AUTH=true awo serve
+```
+
+Either signal alone is refused, and setting `AWO_DEV_INSECURE_NO_AUTH` with any other `AWO_ENV` (including unset) is a **hard startup error**, not a silent downgrade — so a stray flag left in a deployment stops the server instead of opening it.
+
+### Background workers
+
+Both `awo serve` and `cmd/server` start the transactional outbox relay and subscribe the workflow-trigger subscriber. With `TEMPORAL_HOST` unset they run in degraded mode: workflow dispatch fails with a retry-eligible error and the intent stays in the outbox rather than being lost. Both stop the relay cleanly on SIGINT/SIGTERM.
+
 ## Test
 
 Unit tests need no external services. Integration tests (RLS isolation, session storage, audit atomicity, etc.) need a real PostgreSQL database and a real Redis instance — **this framework's test suite deliberately never mocks the database or Redis for anything security-relevant** (see [`docs/16-testing/TEST_STRATEGY.md`](docs/16-testing/TEST_STRATEGY.md)).
@@ -38,6 +87,10 @@ Unit tests need no external services. Integration tests (RLS isolation, session 
 ```bash
 # Point at a real PostgreSQL + Redis instance. A dedicated test database is
 # recommended — integration tests create and drop isolated schemas within it.
+# admin:admin here is the migration-privileged role, matching the official
+# postgres Docker image's default superuser — fine for tests (which create
+# their own restricted awo_app role per-test via testutil/db) and for running
+# migrations, but never for serving real traffic (see "Database roles" above).
 export DATABASE_URL="postgres://admin:admin@localhost:5432/awo?sslmode=disable"
 export TEST_DATABASE_URL="$DATABASE_URL"
 export REDIS_URL="redis://localhost:6379"

@@ -17,6 +17,7 @@ import (
 
 	"awo.so/awo/api/handler"
 	"awo.so/awo/audit"
+	"awo.so/awo/auth"
 	"awo.so/awo/compiler"
 )
 
@@ -27,11 +28,15 @@ type stubQueryer struct {
 	entries []audit.HistoryEntry
 	err     error
 	// captured args for assertion
-	capturedLimit int
+	capturedLimit    int
+	capturedTenantID uuid.UUID
+	calls            int
 }
 
-func (s *stubQueryer) History(_ context.Context, _ string, _ uuid.UUID, limit int) ([]audit.HistoryEntry, error) {
+func (s *stubQueryer) History(_ context.Context, tenantID uuid.UUID, _ string, _ uuid.UUID, limit int) ([]audit.HistoryEntry, error) {
+	s.calls++
 	s.capturedLimit = limit
+	s.capturedTenantID = tenantID
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -51,14 +56,35 @@ func auditSchema(allowAudit bool) *compiler.EntitySchema {
 	}
 }
 
-// buildApp mounts handler.Handle at GET /:id/history on a Fiber app.
+// testViewerTenantID is the tenant of the authenticated viewer buildApp
+// injects. Audit history is scoped to the authenticated session's tenant, so
+// every test that expects a 200 must run with a viewer present.
+var testViewerTenantID = uuid.MustParse("5f1c0000-0000-0000-0000-00000000aaaa")
+
+// buildApp mounts handler.Handle at GET /:id/history on a Fiber app, behind
+// middleware that injects an authenticated viewer — mirroring the production
+// pipeline, where RequireAuth always runs before this route (and, since the
+// P0-B fix, the server refuses to start if it could not).
 func buildApp(h *handler.HistoryHandler) *fiber.App {
+	return buildAppWithViewer(h, auth.NewSystemViewer(testViewerTenantID))
+}
+
+// buildAppWithViewer mounts the handler behind a viewer-injecting middleware.
+// Pass a nil viewer to simulate an unauthenticated request (no viewer in
+// context at all), which the handler must refuse rather than serve.
+func buildAppWithViewer(h *handler.HistoryHandler, viewer auth.ViewerContext) *fiber.App {
 	app := fiber.New(fiber.Config{
 		// Disable Fiber's default error handler to let us assert raw JSON.
 		ErrorHandler: func(c *fiber.Ctx, err error) error {
 			return c.Status(fiber.StatusInternalServerError).SendString(err.Error())
 		},
 	})
+	if viewer != nil {
+		app.Use(func(c *fiber.Ctx) error {
+			c.SetUserContext(auth.WithViewer(c.UserContext(), viewer))
+			return c.Next()
+		})
+	}
 	app.Get("/:id/history", h.Handle)
 	return app
 }

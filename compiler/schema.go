@@ -197,7 +197,15 @@ type EntitySchema struct {
 	ImmutableFields map[string]bool
 
 	// SensitiveFields is the set of field names that are Sensitive: true.
+	// These are stripped from API responses and from audit snapshots — see
+	// [def.FieldDef.Sensitive].
 	SensitiveFields map[string]bool
+
+	// ReadOnlyFields is the set of field names that are ReadOnly: true —
+	// fields a client may never write through the API, on create or update.
+	// Enforced centrally by the runtime pipeline, not per handler, so action
+	// and batch paths are covered as well as generated CRUD.
+	ReadOnlyFields map[string]bool
 
 	// SearchableFields is the set of field names that are Searchable: true.
 	SearchableFields map[string]bool
@@ -457,6 +465,7 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 		RequiredFields:      make(map[string]bool),
 		ImmutableFields:     make(map[string]bool),
 		SensitiveFields:     make(map[string]bool),
+		ReadOnlyFields:      make(map[string]bool),
 		SearchableFields:    make(map[string]bool),
 		LinkTargets:         make(map[string]*EntitySchema),
 		FieldLookups:        make(map[string]*CompiledLookup),
@@ -478,6 +487,9 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 		}
 		if f.Immutable {
 			es.ImmutableFields[f.Name] = true
+		}
+		if f.ReadOnly {
+			es.ReadOnlyFields[f.Name] = true
 		}
 		if f.Sensitive {
 			es.SensitiveFields[f.Name] = true
