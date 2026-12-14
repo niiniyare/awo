@@ -63,10 +63,14 @@ var Definition = def.SystemDefinition{
 			// would likely make this tenant-extensible (see
 			// platform/organization.OrgTypeDefinition for that pattern) —
 			// deliberately not done here to keep this showcase small.
-			Name:     "category",
-			Type:     def.FieldTypeSelect,
-			Label:    "Category",
-			Options:  []string{"travel", "meals", "supplies", "other"},
+			Name:    "category",
+			Type:    def.FieldTypeSelect,
+			Label:   "Category",
+			Options: []string{"travel", "meals", "supplies", "other"},
+			// MaxLen states the applied column's real width. Without it the
+			// generator uses its 100-char default for a select, which does not
+			// describe this table.
+			MaxLen:   20,
 			Required: true,
 		},
 		{
@@ -76,7 +80,15 @@ var Definition = def.SystemDefinition{
 			Type:    def.FieldTypeSelect,
 			Label:   "Status",
 			Options: []string{"draft", "submitted", "approved", "rejected"},
+			MaxLen:  20,
 			Default: func() any { return "draft" },
+			// Required and DefaultSQL together describe what the applied
+			// column is: NOT NULL DEFAULT 'draft'. Default above runs in the
+			// runtime pipeline; DefaultSQL is what the database guarantees
+			// for any write that does not go through it (a backfill, a
+			// maintenance script, a COPY).
+			Required:   true,
+			DefaultSQL: "'draft'",
 		},
 		{
 			// submitted_by is the employee who owns this expense. Set once at
@@ -94,6 +106,23 @@ var Definition = def.SystemDefinition{
 			Name:  "notes",
 			Type:  def.FieldTypeLongText,
 			Label: "Notes",
+		},
+	},
+
+	// Indexes the applied migration already carries. Declaring them is what
+	// makes the metadata describe the real table: undeclared, the generator
+	// both omits them and proposes a single-column tenant_id index that the
+	// composite below already serves through its leftmost prefix.
+	Indexes: []def.IndexDef{
+		{
+			Name:    "idx_business_expense_tenant_status",
+			Columns: []string{"tenant_id", "status"},
+			Comment: "the list view's default filter: this tenant's expenses by status",
+		},
+		{
+			Name:    "idx_business_expense_submitted_by",
+			Columns: []string{"submitted_by"},
+			Comment: "FK lookup, and the Link picker's reverse join",
 		},
 	},
 

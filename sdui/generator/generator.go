@@ -104,6 +104,15 @@ type FieldDef struct {
 	// LinkedEntity is the entity name this field links to (for FieldTypeLink/Lookup).
 	LinkedEntity string
 
+	// DynamicTargets are the permitted targets of a FieldTypeDynamicLink
+	// field. Empty means the field cannot be rendered as a picker — see
+	// fieldTypeToNodeKind.
+	DynamicTargets []widget.DynamicTarget
+
+	// TypeFieldName is the companion column a polymorphic reference stores
+	// its target entity name in.
+	TypeFieldName string
+
 	// Permission is the permission identifier required to view this field.
 	// Empty means no permission required (field always visible to authenticated users).
 	Permission string
@@ -994,20 +1003,34 @@ func (g *EntityGenerator) buildFieldNode(f FieldDef, ctx sduictx.GeneratorContex
 	}
 
 	node := &widget.Node{
-		Kind:          kind,
-		Name:          name,
-		Label:         f.Label,
-		Description:   f.Description,
-		Placeholder:   f.Placeholder,
-		Required:      f.Required,
-		ReadOnly:      readOnly || f.ReadOnly || f.Computed,
-		MaxLength:     f.MaxLength,
-		MinValue:      f.Min,
-		MaxValue:      f.Max,
-		DataSource:    dataSource,
-		CurrencyField: f.CurrencyField,
-		Icon:          f.Icon,
-		ClearOn:       f.ClearOn,
+		Kind:           kind,
+		Name:           name,
+		Label:          f.Label,
+		DynamicTargets: f.DynamicTargets,
+		TypeFieldName:  f.TypeFieldName,
+		Description:    f.Description,
+		Placeholder:    f.Placeholder,
+		Required:       f.Required,
+		ReadOnly:       readOnly || f.ReadOnly || f.Computed,
+		MaxLength:      f.MaxLength,
+		MinValue:       f.Min,
+		MaxValue:       f.Max,
+		DataSource:     dataSource,
+		CurrencyField:  f.CurrencyField,
+		Icon:           f.Icon,
+		ClearOn:        f.ClearOn,
+	}
+
+	// A non-input node needs something to display, or it renders an empty
+	// labelled slot. dynamic_link is the one field type that deliberately
+	// resolves to NodeStaticText (see fieldTypeToNodeKind: the metadata model
+	// cannot yet express a polymorphic link's permitted target set, so no
+	// picker can be generated for it safely), and its own doc comment claimed
+	// "the stored reference is displayed" while nothing bound the value. Bind
+	// it, so the field shows what is actually stored and remains
+	// non-submitting.
+	if kind == widget.NodeStaticText && node.StaticContent == "" && name != "" {
+		node.StaticContent = "${" + name + "}"
 	}
 
 	// Client-side validation rules projected from field bounds, so users get
@@ -1409,22 +1432,19 @@ func fieldTypeToNodeKind(fieldType string, f FieldDef) widget.NodeKind {
 		// picker is honest, a text box invites arbitrary identifiers.
 		return widget.NodeMultiSelect
 	case "dynamic_link":
-		// A polymorphic reference (link_type + link_name): the target entity is
-		// determined at runtime, so there is no single search endpoint to point
-		// a picker at, and the compiler deliberately builds no CompiledLookup
-		// for it (compiler/schema.go phase 2.5 covers Link and LinkList only).
+		// A polymorphic reference. With a declared, compiled target set it
+		// renders as a dependent pair: a type selector over the permitted
+		// targets, and a record picker whose source follows the chosen type.
 		//
-		// It previously fell through to the default and rendered as an editable
-		// text input — a field that accepts any identifier for any entity, with
-		// the only validation being whatever the server happens to do with it.
-		// That is precisely what must not ship.
-		//
-		// Until the metadata model can express a dynamic link's permitted
-		// target set (see the dependency recorded in
-		// docs/audit/MVP_CAPABILITY_BASELINE.md), the safe rendering is
-		// read-only: the stored reference is displayed, and editing it through
-		// a generated form is not offered. NodeStatic is non-input, so no value
-		// is submitted at all.
+		// Without one it stays non-input. That was the only safe rendering
+		// before FieldDef.LinkTargets existed, and it remains the right answer
+		// for a field whose targets cannot be resolved: an editable identifier
+		// box would accept any id for any entity with nothing to validate it
+		// against. registry.BuildFrom now rejects a dynamic link with no
+		// targets, so this branch is reached only for a hand-built schema.
+		if len(f.DynamicTargets) > 0 {
+			return widget.NodeDynamicLink
+		}
 		return widget.NodeStaticText
 	case "tree_link":
 		return widget.NodeTreeSelect

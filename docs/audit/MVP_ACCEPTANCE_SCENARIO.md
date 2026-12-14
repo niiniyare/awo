@@ -4,7 +4,7 @@
 
 **Status: partially implemented.** MVP Hardening Sprint 1 built most of it while proving the security fixes, because proving them honestly required the real chain end to end. This document states exactly which steps run today, where, and which remain proposals.
 
-**Written:** 2026-12-08. Every "exists today" claim names the test that proves it and was executed.
+**Written:** 2026-12-08. **Updated 2026-12-14** (MVP Sprint 2 — SDUI completeness): steps 8 and 10 closed, §3.1, §3.2 and §3.5 closed. Every "exists today" claim names the test that proves it and was executed.
 
 ---
 
@@ -29,32 +29,49 @@ The harness lives in `api/router/tenant_identity_pg_test.go` (`setupIdentityHarn
 | 5 | Authentication | **Covered (session lookup stubbed)** | real `RequireAuth` + real `auth.Session`; `TestTenantIdentity_PG_UnauthenticatedRequestsExposeNothing` |
 | 6 | Role and permission enforcement | **Covered** | real `auth.NewCasbinEvaluator` with real role→permission bindings |
 | 7 | Generated API | **Covered** | all six CRUD routes plus `/:id/history` exercised over HTTP |
-| 8 | Server-driven UI | **Not covered** | `SDUIEngine` is nil in the harness — see §3.1 |
+| 8 | Server-driven UI | **Covered** | `TestSDUIAcceptance_EndToEnd_PG` (Sprint 2) drives list / create / detail / edit screens and executes the URLs they declare; `TestSDUI_PG_*` pins the security chain |
 | 9 | CRUD where allowed | **Covered** | create/read/update/delete, positive and negative |
-| 10 | Server-side validation | **Partially covered** | `Immutable` → 422 proven; `Required`/`MaxLen` not asserted in this scenario |
+| 10 | Server-side validation | **Covered** | `TestSDUIAcceptance_EndToEnd_PG/08_server_side_validation_is_authoritative`: Required, MaxLen, Select option and numeric Min each → 422 naming the field, with the row not written |
 | 11 | Field-level security | **Covered** | `TestFieldPermissions_PG_*`: `ReadOnly` rejected, `Sensitive` withheld, `Hidden` pinned as presentation-only, `tenant_id` not client-settable |
 | 12 | Audit recording | **Covered** | `TestAudit_PG_MutationsAreRecordedWithTheAuthenticatedTenant`: create/update/delete, correct tenant, before/after snapshots |
 | 13 | Document lifecycle | **Not covered — not implemented** | no `docstatus` exists; see `MVP_CAPABILITY_BASELINE.md` §3.1 |
 | 14 | Events / outbox behaviour | **Covered elsewhere** | `cmd/awo/serve_startup_pg_test.go` proves the relay delivers and dispatches a real workflow through a running server; 20 further tests in `events/outbox/relay_pg_test.go` |
 | 15 | Reports or operational views | **Not covered** | `report/` has golden SQL tests but no permission-integrated surface |
 
-**Score: 11 of 15 steps covered, 1 partial, 3 absent** — and each absence maps to a capability the baseline already classifies as a gap, not to a testing oversight.
+**Score (after MVP Sprint 2): 13 of 15 steps covered, 2 absent** — document lifecycle (13) and reports (15). Each absence maps to a capability the baseline already classifies as a gap, not to a testing oversight.
+
+**Score as first written (2026-12-08): 11 covered, 1 partial, 3 absent.**
 
 ---
 
 ## 3. Proposed completion
 
-### 3.1 Add SDUI to the scenario (small, do first)
+### 3.1 Add SDUI to the scenario — **DONE (MVP Sprint 2)**
 
-Pass a real `sdui_engine.Engine` into the existing harness and assert that `GET /api/v1/ui/{module}/{resource}/list` returns a schema whose fields match the compiled metadata — specifically that a `Sensitive` field is absent and a `ReadOnly` field is marked read-only. That closes step 8 and gives field-level security a second, UI-facing assertion.
+A real `sdui_engine.Engine` is wired into the harness (`withSDUI`) and into the
+Sprint 2 suite. Generated list, create, detail and edit schemas are asserted
+against the compiled metadata, and — more than originally proposed — the data
+URLs those schemas declare are then *executed* through the real API rather than
+read as documentation.
 
-**Acceptance:** generated list and form schemas for the scenario entity contain exactly the expected fields, with no `Sensitive` field present.
+**Closed by:** `api/router/sdui_integration_pg_test.go`,
+`api/router/sdui_acceptance_pg_test.go`.
 
-### 3.2 Add validation breadth (small)
+### 3.2 Add validation breadth — **DONE (MVP Sprint 2)**
 
-Assert `Required` rejection, `MaxLen` rejection and `Select` option rejection over HTTP. The pipeline implements these; the scenario simply does not assert them yet.
+The original note that "the pipeline implements these" was wrong, and
+measuring it is what found that out. `Required` was enforced; `MaxLen` and the
+`Select` option set were enforced **only by the generated DDL**, so an
+over-length value returned HTTP 500 `internal_error` (SQLSTATE 22001) and an
+invalid option returned HTTP 400 naming a constraint
+(`business_expense_category_check`) rather than a field.
 
-**Acceptance:** each invalid input returns 422 naming the field; the row is not written.
+Both are now checked in `runtime.validateDeclaredConstraints` from the same
+metadata the DDL is generated from, alongside numeric `Min`/`Max`. The database
+constraints remain as the backstop.
+
+**Closed by:** `api/router/sdui_acceptance_pg_test.go` step 08,
+`runtime/pipeline_declared_constraints_test.go`.
 
 ### 3.3 Add lifecycle once implemented (blocked on §3.1 of the baseline)
 
@@ -68,9 +85,13 @@ Define a `ReportDefinition` over the scenario entity and assert it returns only 
 
 **Acceptance:** a report run by tenant A returns zero of tenant B's rows, proven against seeded data in both tenants.
 
-### 3.5 Promote to a single named scenario test
+### 3.5 Promote to a single named scenario test — **DONE (MVP Sprint 2)**
 
-The steps currently live across three suites because each grew from a security fix. Once §3.1–3.2 land, consolidate into one `TestMVPAcceptance_EndToEnd_PG` that runs the whole workflow in order, so a single failure name tells a reviewer "the MVP workflow is broken" rather than "one of nineteen tests failed".
+`TestSDUIAcceptance_EndToEnd_PG` runs the whole generated-UI workflow in order
+as one named scenario with numbered subtests, so a single failure name tells a
+reviewer which step of the workflow broke. The pre-existing security suites are
+kept as-is: they assert properties (tenant identity, audit, field permissions)
+that must hold independently of any one workflow.
 
 ---
 
@@ -79,7 +100,7 @@ The steps currently live across three suites because each grew from a security f
 | Stub | Why it is acceptable |
 |---|---|
 | Session lookup (`stubSessions`) | `RequireAuth` depends on the `middleware.SessionValidator` interface; the subject under test is the request pipeline, not Redis. The stub returns a genuine `auth.Session`, so the viewer is the production type built the production way. Real Redis sessions are exercised separately. |
-| `LinkResolver: nil` | Link-label resolution has its own RLS test (`contrib/pgx/link_resolver_rls_test.go`). |
+| `LinkResolver: nil` (tenant-identity and field-permission suites only) | Link-label resolution has its own RLS test (`contrib/pgx/link_resolver_rls_test.go`). The Sprint 2 and expense suites wire the **real** `contrib.NewLinkResolver`, so label resolution is exercised end to end there. Note that label resolution is a display concern: tenant-scoped validation of a link *value* on write is enforced in the repository regardless of whether a resolver is wired (`contrib/pgx/link_references.go`). |
 | Temporal executor | `NoopExecutor` in most tests; a **real** Temporal dispatch is verified in `cmd/awo/serve_startup_pg_test.go` when `TEMPORAL_HOST` is set. |
 
 Nothing security-relevant is mocked: tenant isolation, authorization, field permissions and audit all run against real code and a real database.
@@ -91,6 +112,9 @@ Nothing security-relevant is mocked: tenant isolation, authorization, field perm
 ```bash
 export TEST_DATABASE_URL="postgres://<migration-role>@localhost:5432/awo?sslmode=disable"
 export REDIS_URL="redis://localhost:6379"
+
+# The SDUI completeness scenario (MVP Sprint 2)
+go test ./api/router/ -run TestSDUIAcceptance_EndToEnd_PG -v -count=1
 
 # The scenario coverage that exists today
 go test ./api/router/ -v -count=1

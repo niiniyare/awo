@@ -21,10 +21,27 @@ import (
 // SettingDefinition is the platform_setting entity.
 // Settings are key-value pairs scoped to a namespace (module.key pattern).
 var SettingDefinition = def.SystemDefinition{
-	Name:        "setting",
-	Module:      "platform",
-	Label:       "Setting",
-	LabelPlural: "Settings",
+
+	// ExternalSchema: this table is genuinely tenant-isolated, but by
+	// (scope, scope_ref) under two bespoke RLS policies that separate read
+	// visibility from write authority — not by a tenant_id column. The schema
+	// generator has no vocabulary for that isolation model, so it does not
+	// claim authority over this table. See MVP_SPRINT3_SCHEMA_REPORT.md.
+	ExternalSchema: true,
+
+	// ScopeSystem is what the repository's column contract needs: the table
+	// has no tenant_id column, and contrib/pgx builds its SELECT list from
+	// this flag. Declaring ScopeTenant made every read of this entity fail
+	// with `column platform_setting.tenant_id does not exist` — proven by
+	// cmd/migrate's column-contract test.
+	Scope: def.ScopeSystem,
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	NoCustomFields: true,
+	Name:           "setting",
+	Module:         "platform",
+	Label:          "Setting",
+	LabelPlural:    "Settings",
 
 	Fields: []def.FieldDef{
 		{

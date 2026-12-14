@@ -20,6 +20,7 @@ import (
 	"awo.so/awo/compiler"
 	"awo.so/awo/def"
 	"awo.so/awo/driver"
+	"awo.so/awo/filter"
 	"awo.so/awo/runtime"
 )
 
@@ -52,8 +53,35 @@ func (h *EntityHandler) List(c *fiber.Ctx) error {
 	}
 
 	// AMIS sends orderBy=field&orderDir=asc|desc when the user clicks a column header.
+	orderBy := c.Query("orderBy")
+
+	// Every client-named column is checked against the entity's real columns
+	// before any SQL is built, so an unknown field is a 400 naming the field
+	// rather than a 500 from PostgreSQL. See api/handler/list_query.go.
+	if err := validateQueryFields(f, orderBy, h.schema); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(err))
+	}
+
+	// Free-text search: `?q=<term>` matches the entity's compiled SearchFields.
+	// This is the one contract generated Link pickers search through, so the
+	// same tenant scope, authorization and Sensitive-field stripping apply to
+	// a picker's option list as to any other read of this entity.
+	if raw, ok := searchTerm(c); ok {
+		if len(h.schema.SearchFields) == 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(
+				response.Wrap(searchUnsupportedError(h.schema)))
+		}
+		if sf := searchFilter(h.schema, raw); sf != nil {
+			if f == nil {
+				f = sf
+			} else {
+				f = filter.And(f, sf)
+			}
+		}
+	}
+
 	queryOpts := []driver.QueryOption{driver.WithPage(page, pageSize)}
-	if orderBy := c.Query("orderBy"); orderBy != "" {
+	if orderBy != "" {
 		queryOpts = append(queryOpts, driver.WithSort(orderBy, c.Query("orderDir") != "desc"))
 	}
 

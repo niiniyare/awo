@@ -401,12 +401,25 @@ func CanonicalExpr(e string) string {
 				j++
 			}
 		}
+		// ...and the "[]" of an array cast: `::text[]` must vanish entirely,
+		// or the leftover brackets break every later pattern.
+		for strings.HasPrefix(s[j:], "[]") {
+			j += 2
+		}
 		s = s[:i] + s[j:]
 	}
-	// Normalise ANY(ARRAY[...]) back toward IN (...).
-	s = strings.ReplaceAll(s, "= any (array[", "in (")
-	s = strings.ReplaceAll(s, "= any (array [", "in (")
-	s = strings.ReplaceAll(s, "])", ")")
+	// Normalise `= ANY (ARRAY[...])` back to `IN (...)`.
+	//
+	// This one shape matters more than any other: PostgreSQL rewrites every
+	// `col IN ('a','b')` CHECK into `col = ANY (ARRAY['a','b'])` on the way
+	// into the catalog, so without this every Select option set an entity
+	// declares reads as drifted from the identical constraint in the database.
+	// Done by scanning rather than by ReplaceAll because the parentheses nest:
+	// the stored form is `((col)::text = ANY ((ARRAY[...])::text[]))`, and
+	// blanket-replacing "])" with ")" corrupts any expression that legitimately
+	// ends an array inside a larger term.
+	s = stripRedundantParens(s)
+	s = normalizeAnyArray(s)
 	// Collapse whitespace and drop spaces adjacent to punctuation.
 	s = strings.Join(strings.Fields(s), " ")
 	for _, p := range []string{"(", ")", ",", "="} {
@@ -417,7 +430,17 @@ func CanonicalExpr(e string) string {
 	for len(s) > 1 && s[0] == '(' && s[len(s)-1] == ')' && balanced(s[1:len(s)-1]) {
 		s = s[1 : len(s)-1]
 	}
-	return s
+	// Finally remove every remaining space. By this point tokens are already
+	// separated by punctuation, and PostgreSQL's spacing around keywords
+	// differs from hand-written SQL in ways that carry no meaning
+	// (`category in (...)` vs `(category)::text = ANY (...)` reduce to the
+	// same tokens but not the same spacing). Both sides go through this
+	// identically, so it cannot make two different expressions agree except
+	// by merging adjacent identifiers — which would require a column actually
+	// named, say, "xin". The cost of that is one warning-level false
+	// negative; the benefit is that every Select option set in the repository
+	// compares correctly.
+	return strings.ReplaceAll(s, " ", "")
 }
 
 func balanced(s string) bool {
@@ -502,4 +525,194 @@ func (e *UnsupportedError) Error() string {
 		return fmt.Sprintf("dbschema: entity %q field %q: %s", e.Entity, e.Field, e.Reason)
 	}
 	return fmt.Sprintf("dbschema: entity %q: %s", e.Entity, e.Reason)
+}
+
+// normalizeAnyArray rewrites `<expr> = any (array[v1, v2])` to
+// `<expr> in (v1, v2)`, leaving everything else alone. Casts have already
+// been stripped by the caller, so the input looks like
+// `col = any (array['a','b'])`, possibly with extra parentheses.
+func normalizeAnyArray(s string) string {
+	for {
+		i, markerLen := findAnyArray(s)
+		if i < 0 {
+			return s
+		}
+		// Find the "]" closing the array literal, respecting nesting.
+		j := i + markerLen
+		depth := 0
+		end := -1
+		for ; j < len(s); j++ {
+			switch s[j] {
+			case '[':
+				depth++
+			case ']':
+				if depth == 0 {
+					end = j
+				} else {
+					depth--
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return s // malformed; leave as-is rather than corrupt it
+		}
+		values := s[i+markerLen : end]
+		// Consume the parentheses closing the `any (` call.
+		rest := strings.TrimPrefix(s[end+1:], ")")
+		rest = strings.TrimPrefix(rest, ")")
+		s = s[:i] + "in (" + values + ")" + rest
+	}
+}
+
+// findAnyArray locates `= any (array[` allowing extra parentheses between the
+// call and the array literal, which is how PostgreSQL renders an array cast:
+// `= ANY ((ARRAY[...])::text[])`. Returns the offset of the "=" and the length
+// of the matched prefix, or -1.
+func findAnyArray(s string) (int, int) {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '=' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] == ' ' {
+			j++
+		}
+		if !strings.HasPrefix(s[j:], "any") {
+			continue
+		}
+		j += 3
+		for j < len(s) && (s[j] == ' ' || s[j] == '(') {
+			j++
+		}
+		if !strings.HasPrefix(s[j:], "array[") {
+			continue
+		}
+		return i, (j + len("array[")) - i
+	}
+	return -1, 0
+}
+
+// stripRedundantParens removes parentheses that cannot affect grouping.
+//
+// A paren group is redundant when its contents contain no top-level AND/OR:
+// `(user_id is not null)` and `(category)` mean exactly what their contents
+// mean, however they are nested. Groups that DO contain a top-level connective
+// are left untouched, because there `a and (b or c)` and `(a and b) or c` are
+// different expressions and collapsing them would make the differ report two
+// genuinely different constraints as equal — a missed schema defect, which is
+// the one error this comparison must not make.
+func stripRedundantParens(s string) string {
+	for pass := 0; pass < 10; pass++ {
+		next := stripRedundantParensOnce(s)
+		if next == s {
+			return s
+		}
+		s = next
+	}
+	return s
+}
+
+func stripRedundantParensOnce(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '(' {
+			continue
+		}
+		// Find this group's matching close.
+		depth, end := 0, -1
+		for j := i; j < len(s); j++ {
+			switch s[j] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					end = j
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return s
+		}
+		inner := s[i+1 : end]
+		// A function call's parentheses are never redundant: the "(" is
+		// preceded by an identifier character.
+		if i > 0 && isIdentByte(s[i-1]) {
+			continue
+		}
+		// Nor are the parentheses of a value list: `in ('a','b')` means
+		// something different from `in 'a','b'`. Guarding this is what makes
+		// a declared `col IN (...)` CHECK and the `= ANY (ARRAY[...])` form
+		// PostgreSQL stores it as reduce to the same string.
+		if precededByListKeyword(s, i) {
+			continue
+		}
+		if hasTopLevelConnective(inner) {
+			continue
+		}
+		return s[:i] + inner + s[end+1:]
+	}
+	return s
+}
+
+// precededByListKeyword reports whether the paren at i follows a keyword that
+// introduces a parenthesised value list.
+func precededByListKeyword(s string, i int) bool {
+	j := i
+	for j > 0 && s[j-1] == ' ' {
+		j--
+	}
+	for _, kw := range []string{"in", "any", "all", "values"} {
+		if j >= len(kw) && s[j-len(kw):j] == kw {
+			k := j - len(kw)
+			if k == 0 || !isIdentByte(s[k-1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// hasTopLevelConnective reports whether s contains an AND or OR outside any
+// nested parentheses.
+func hasTopLevelConnective(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+			continue
+		case ')':
+			depth--
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		if wordAt(s, i, "and") || wordAt(s, i, "or") {
+			return true
+		}
+	}
+	return false
+}
+
+// wordAt reports whether word occurs at i as a whole word.
+func wordAt(s string, i int, word string) bool {
+	if !strings.HasPrefix(s[i:], word) {
+		return false
+	}
+	if i > 0 && isIdentByte(s[i-1]) {
+		return false
+	}
+	j := i + len(word)
+	return j >= len(s) || !isIdentByte(s[j])
 }

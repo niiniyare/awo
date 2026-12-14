@@ -2,7 +2,7 @@
 
 **Status:** Baseline and sequencing only. **Nothing here is implemented by this sprint** beyond what Packages 1 and 2 delivered (security closure and framework completeness). It converts [`FRAPPE_CAPABILITY_ASSESSMENT.md`](FRAPPE_CAPABILITY_ASSESSMENT.md)'s capability-by-capability analysis into a decision-ready, dependency-ordered plan with acceptance criteria.
 
-**Written:** 2026-12-08, at the end of MVP Hardening Sprint 1. Every "current status" below was verified against the source tree and a live migrated database at that time, not inferred from documentation.
+**Written:** 2026-12-08, at the end of MVP Hardening Sprint 1. **Updated 2026-12-14** at the end of MVP Sprint 2 (SDUI completeness) — §3.2 closed, rows 9 and 17 revised — and again at the end of MVP Sprint 3 (generator-authoritative schema) — §3.3 closed, row 11 revised. Every "current status" below was verified against the source tree and a live migrated database at that time, not inferred from documentation.
 
 **Framing:** Frappe is the product and developer-experience reference; Awo's architecture is its own. Feature-count parity is not the goal. The question each row answers is: *can a competent developer build a serious multi-tenant business application on Awo, and debug it when it misbehaves?*
 
@@ -35,15 +35,15 @@ Status legend: **Present** = implemented and tested · **Partial** = usable but 
 | 6 | Audit, enabled by default | Present | **Essential** | 4 | done (this sprint) |
 | 7 | Server-side field permissions | Present | **Essential** | 2, 5 | done (this sprint) |
 | 8 | Transactional outbox + workflow dispatch | Present | **Essential** | 1 | done |
-| 9 | Generated list / detail / form views (SDUI) | Partial | **Essential** | 3 | **1st** |
+| 9 | Generated list / detail / form views (SDUI) | Present | **Essential** | 3 | done (Sprint 2) |
 | 10 | **Document lifecycle: draft / submit / cancel** | **Absent** | **Essential** | 1, 6, 8 | **2nd** |
-| 11 | Generator-authoritative schema | Partial | **Essential** | 1 | **3rd** |
+| 11 | Generator-authoritative schema | Present | **Essential** | 1 | done (Sprint 3) |
 | 12 | Record-level permissions (declarative) | Partial | Enhancement | 5 | 4th |
 | 13 | Reports and operational views | Partial | Enhancement | 3, 12 | 5th |
 | 14 | Integrated Desk, workspaces, navigation | Partial | Enhancement | 9, 13 | 6th |
 | 15 | Approval / rejection state machine | Absent | Enhancement | 10 | 7th |
 | 16 | Dashboards | Absent | Enhancement | 13 | 8th |
-| 17 | Link fields and relationships in UI | Partial | Enhancement | 9 | 9th |
+| 17 | Link fields and relationships in UI | Present | Enhancement | 9 | Link/LinkList done (Sprint 2); DynamicLink done (Sprint 3) |
 | 18 | Background jobs (declarative inventory) | Partial | Enhancement | 8 | 10th |
 | 19 | Notifications | Absent | Enhancement | 8, 10 | 11th |
 | 20 | CLI and scaffolding | Present | **Essential** | — | done |
@@ -82,17 +82,65 @@ Status legend: **Present** = implemented and tested · **Partial** = usable but 
 
 **Acceptance criteria.** Real-PostgreSQL and real-HTTP tests proving: a draft is editable; submit flips `doc_status` and writes an audit record **in the same transaction** (assert a forced rollback leaves neither); a protected-field update on a submitted row is rejected both by the pipeline and, with the pipeline bypassed, by the database; `AllowOnSubmit` fields stay editable; cancel is legal only from submitted; every illegal transition is rejected; the generated SDUI form for a submitted record renders read-only.
 
-### 3.2 Generated list / detail / form views
+### 3.2 Generated list / detail / form views — **CLOSED by MVP Sprint 2 (2026-12-14)**
 
-**Status.** Present and working, but relation/polymorphic-link rendering is incomplete (`TECHNICAL_DEBT.md` P1-3) and only one renderer exists (a deliberate choice, not a gap).
+**Status.** Forms, lists and detail views are generated from compiled metadata
+and verified end to end through the real router, API, RLS, RBAC and audit
+pipeline by `TestSDUIAcceptance_EndToEnd_PG`. Link and LinkList fields render
+searchable pickers that search the real, tenant-scoped API; the selected value
+is validated server-side against the caller's own tenant scope.
 
-**Why first in order.** It is the last mile of every other capability: an entity with a correct API and no usable view is not a usable application. It is also the cheapest of the three — the machinery exists.
+**What the sprint found that this section did not predict.** The generator was
+largely right; the *contract underneath it* was not:
 
-**Acceptance criteria.** Golden-schema conformance tests per field type, including link and polymorphic fields; a generated form that round-trips create → read → update for the reference entity without hand-written UI.
+- `?q=` free-text search did not exist. Every generated Link picker pointed at
+  `…?q=${keywords}&tenant_id=${tenant_id}`, and the list handler ignored both
+  parameters — so typing in a picker filtered nothing and it only ever offered
+  its first unfiltered page. `?q=` is now a real, metadata-driven contract
+  (`EntitySchema.SearchFields`), and the bogus client-supplied `tenant_id`
+  template is gone.
+- A Link value was never validated against the caller's tenant. The foreign key
+  cannot do it: PostgreSQL evaluates FK checks with RLS bypassed. A tenant-A
+  caller could store a reference to a tenant-B record. Now checked in the
+  repository, inside the write's own transaction
+  (`contrib/pgx/link_references.go`).
+- `MaxLen` and `Select` option sets were enforced only by the generated DDL, so
+  invalid input returned 500 / a constraint name rather than a 422 naming the
+  field. Now enforced from the same metadata in the runtime pipeline.
+- An unknown filter or sort field reached PostgreSQL and returned a generic
+  500 while logging the column name. Now a 400 naming the field, with
+  `sqlbuild.BuildWithAllowlist` (previously tested but never called from the
+  repository) as the structural backstop.
 
-### 3.3 Generator-authoritative schema
+**Still absent.** `FieldTypeDynamicLink` — see `def.FieldTypeDynamicLink`'s own
+doc comment. It needs permitted-target metadata on `FieldDef` **and** the
+companion `{name}_type` column the DDL generator does not emit. Until then the
+generator renders it as non-input display text rather than an editable
+identifier box, and the sprint reports it as BLOCKED rather than simulating it.
 
-**Status.** The generator exists, is tested, and is exposed as `awo generate migrations` — but the one real worked example (`examples/expense`) uses hand-written SQL, and the two have diverged.
+### 3.3 Generator-authoritative schema — **CLOSED by MVP Sprint 3 (2026-12-14)**
+
+**Status.** Closed. One mapping from compiled metadata to PostgreSQL
+(`awo/dbschema`), database introspection into the same model, structural drift
+detection, and reviewable migration generation — with a clean install, an
+upgrade, and generated DDL applied on its own all verified against real
+PostgreSQL. See [`MVP_SPRINT3_SCHEMA_REPORT.md`](MVP_SPRINT3_SCHEMA_REPORT.md).
+
+**What the sprint found that this section underestimated.** "The two have
+diverged" was true and far too mild. The generator's output could not be
+applied at all: it omitted the `custom_fields` column every read of every
+system entity selects, emitted a global `UNIQUE (col)` where the applied schema
+has `UNIQUE (tenant_id, col)` (both a multi-tenancy break and a cross-tenant
+existence oracle), and attached an audit trigger to a stub function four
+releases after ADR-019 removed that path. Measuring it also surfaced defects
+that had nothing to do with generation: eight registered entities could not be
+read through the framework's own repository, two could not be written, six
+tables never maintain `updated_at`, and `pg_trgm` was unavailable to any module
+below priority 21.
+
+**Original status text, for the record.** The generator exists, is tested, and
+is exposed as `awo generate migrations` — but the one real worked example
+(`examples/expense`) uses hand-written SQL, and the two have diverged.
 
 **Why it matters more than it looks.** This sprint and the preceding phase found **three** hand-written migrations drifted from the generator contract, and one of those drifts was a cross-tenant write hole. That makes this a security property, not only a "define once" credibility claim.
 
@@ -118,10 +166,19 @@ DONE (verified this sprint and the two before it)
   entity definitions -> generated API -> tenant isolation -> auth/RBAC
                      -> audit -> field permissions -> outbox/workflow dispatch
 
-NEXT (MVP-essential, in order)
-  1. SDUI completeness (link/relation rendering)        [smallest, unblocks everything visible]
+DONE (MVP Sprint 2, 2026-12-14)
+  1. SDUI completeness: generated forms/lists/details, Link + LinkList
+     pickers over a real ?q= search contract, tenant-scoped reference
+     validation, metadata-driven server-side validation
+
+DONE (MVP Sprint 3, 2026-12-14)
+  3. Generator-authoritative schema: one metadata->PostgreSQL mapping
+     (awo/dbschema), introspection, structural drift detection, reviewable
+     migration generation, five real-PostgreSQL parity tests, and
+     DynamicLink implemented end to end
+
+NEXT (MVP-essential)
   2. Document lifecycle (draft/submit/cancel)           [largest product gap]
-  3. Generator-authoritative schema + CI diff           [security property, not just hygiene]
 
 THEN (MVP enhancements, dependency order)
   4. Declarative record scope  ->  5. Reports  ->  6. Workspaces/Desk

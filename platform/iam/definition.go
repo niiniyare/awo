@@ -22,6 +22,7 @@ var UserDefinition = def.SystemDefinition{
 			Unique:     true,
 			Searchable: true,
 			MaxLen:     254, // RFC 5321 maximum
+			UniqueName: "uq_iam_user_tenant_email",
 		},
 		{
 			Name:       "full_name",
@@ -41,6 +42,10 @@ var UserDefinition = def.SystemDefinition{
 			Sensitive: true,
 			Hidden:    true,
 			MaxLen:    72, // bcrypt output is always 60 bytes; 72 provides margin
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "''",
 		},
 		{
 			Name:    "status",
@@ -53,12 +58,21 @@ var UserDefinition = def.SystemDefinition{
 				"locked":   "danger",
 			},
 			Default: func() any { return "active" },
+			MaxLen:  20,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'active'",
 		},
 		{
 			Name:    "email_verified",
 			Type:    def.FieldTypeBool,
 			Label:   "Email Verified",
 			Default: func() any { return false },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "false",
 		},
 		{
 			// last_login_at is written by AuthService.Login; not writable via API.
@@ -76,6 +90,11 @@ var UserDefinition = def.SystemDefinition{
 		BeforeCreate: []def.BeforeCreateHook{&UserPasswordHasher{}},
 		BeforeUpdate: []def.BeforeUpdateHook{&UserPasswordHasher{}},
 	},
+	Indexes: []def.IndexDef{
+		{Name: "idx_iam_user_tenant_status", Columns: []string{"tenant_id", "status"}},
+		{Name: "idx_iam_user_email", Columns: []string{"email"}},
+	},
+
 	Permissions: def.PermissionSet{
 		Create: []string{"iam.user.create"},
 		Read:   []string{"iam.user.read"},
@@ -146,6 +165,17 @@ var UserRoleDefinition = def.SystemDefinition{
 		AfterCreate: []def.AfterCreateHook{userRoleChangeHook},
 		AfterDelete: []def.AfterDeleteHook{userRoleChangeHook},
 	},
+	Indexes: []def.IndexDef{
+		{
+			Name:    "uq_iam_user_role_tenant_user_role",
+			Columns: []string{"tenant_id", "user_id", "role_name"},
+			Unique:  true,
+			Comment: "a user holds each role at most once per tenant",
+		},
+		{Name: "idx_iam_user_role_user_id", Columns: []string{"tenant_id", "user_id"}},
+		{Name: "idx_iam_user_role_role_name", Columns: []string{"tenant_id", "role_name"}},
+	},
+
 	Permissions: def.PermissionSet{
 		Create: []string{"iam.user_role.create"},
 		Read:   []string{"iam.user_role.read"},
@@ -167,13 +197,14 @@ var ServiceAccountDefinition = def.SystemDefinition{
 	Description: "Machine principal for API-to-API integrations. Authenticates via API tokens.",
 	Fields: []def.FieldDef{
 		{
-			Name:      "name",
-			Type:      def.FieldTypeData,
-			Label:     "Name",
-			Required:  true,
-			Immutable: true,
-			Unique:    true,
-			MaxLen:    128,
+			Name:       "name",
+			Type:       def.FieldTypeData,
+			Label:      "Name",
+			Required:   true,
+			Immutable:  true,
+			Unique:     true,
+			MaxLen:     128,
+			UniqueName: "uq_iam_service_account_tenant_name",
 		},
 		{
 			Name:  "description",
@@ -186,12 +217,21 @@ var ServiceAccountDefinition = def.SystemDefinition{
 			Label:   "Status",
 			Options: []string{"active", "inactive"},
 			Default: func() any { return "active" },
+			MaxLen:  20,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'active'",
 		},
 	},
 	// iam_service_account's real migration (003_iam_service_account.up.sql)
 	// has updated_at but no custom_fields column. See
 	// docs/00-overview/TECHNICAL_FINDINGS_AND_FUTURE_IMPROVEMENTS.md §B.7.
 	NoCustomFields: true,
+	Indexes: []def.IndexDef{
+		{Name: "idx_iam_service_account_status", Columns: []string{"tenant_id", "status"}},
+	},
+
 	Permissions: def.PermissionSet{
 		Create: []string{"iam.service_account.create"},
 		Read:   []string{"iam.service_account.read"},
@@ -240,6 +280,13 @@ var APITokenDefinition = def.SystemDefinition{
 			Immutable: true,
 			Hidden:    true,
 			MaxLen:    64, // SHA-256 hex: always 64 characters
+			// NOT NULL in the applied column.
+			Required: true,
+			// Uniqueness is declared as an explicit IndexDef below, NOT as
+			// FieldDef.Unique: on a tenant-scoped entity that flag means
+			// (tenant_id, field), and a token hash must identify exactly one
+			// principal across every tenant. The explicit form is the only
+			// one that can say "this column alone".
 		},
 		{
 			Name:  "expires_at",
@@ -257,6 +304,10 @@ var APITokenDefinition = def.SystemDefinition{
 			Type:    def.FieldTypeBool,
 			Label:   "Revoked",
 			Default: func() any { return false },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "false",
 		},
 	},
 	// iam_api_token's real migration (004_iam_api_token.up.sql) has neither
@@ -264,6 +315,30 @@ var APITokenDefinition = def.SystemDefinition{
 	// docs/00-overview/TECHNICAL_FINDINGS_AND_FUTURE_IMPROVEMENTS.md §B.7.
 	NoUpdatedAt:    true,
 	NoCustomFields: true,
+	Indexes: []def.IndexDef{
+		{
+			Name:    "uq_iam_api_token_hash",
+			Columns: []string{"token_hash"},
+			Unique:  true,
+			Comment: "a token hash identifies exactly one token, across all tenants",
+		},
+		{Name: "idx_iam_api_token_sa", Columns: []string{"service_account_id"}},
+		{Name: "idx_iam_api_token_hash", Columns: []string{"token_hash"}},
+		{
+			Name:    "idx_iam_api_token_revoked",
+			Columns: []string{"is_revoked"},
+			// Partial: only live tokens are ever looked up this way, so the
+			// index covers a small fraction of the table.
+			Where: "NOT is_revoked",
+		},
+		{
+			Name:    "uq_iam_api_token_sa_name",
+			Columns: []string{"service_account_id", "name"},
+			Unique:  true,
+			Comment: "a service account's token names are unique to it",
+		},
+	},
+
 	Permissions: def.PermissionSet{
 		Create: []string{"iam.api_token.create"},
 		Read:   []string{"iam.api_token.read"},
@@ -302,6 +377,12 @@ var SessionDefinition = def.SystemDefinition{
 			Immutable: true,
 			Hidden:    true,
 			MaxLen:    64,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Globally unique, declared as an explicit IndexDef below for the
+			// same reason as iam_api_token.token_hash: FieldDef.Unique would
+			// scope it to the tenant, and a session token must resolve to one
+			// session regardless of tenant.
 		},
 		{
 			Name:       "user_id",
@@ -368,6 +449,37 @@ var SessionDefinition = def.SystemDefinition{
 	// docs/00-overview/TECHNICAL_FINDINGS_AND_FUTURE_IMPROVEMENTS.md §B.7.
 	NoUpdatedAt:    true,
 	NoCustomFields: true,
+	// The applied table's own invariant: a session belongs to exactly one
+	// principal. No single FieldDef can state a cross-column rule.
+	Checks: []def.CheckDef{
+		{
+			Name: "chk_iam_session_principal",
+			Expr: "(user_id IS NOT NULL AND service_account_id IS NULL) OR " +
+				"(user_id IS NULL AND service_account_id IS NOT NULL)",
+			Comment: "exactly one principal per session",
+		},
+	},
+
+	Indexes: []def.IndexDef{
+		{
+			Name:    "idx_iam_session_user_id",
+			Columns: []string{"tenant_id", "user_id"},
+			Where:   "user_id IS NOT NULL AND revoked_at IS NULL",
+		},
+		{
+			Name:    "uq_iam_session_token_hash",
+			Columns: []string{"token_hash"},
+			Unique:  true,
+			Comment: "a session token identifies exactly one session, across all tenants",
+		},
+		{Name: "idx_iam_session_token_hash", Columns: []string{"token_hash"}},
+		{
+			Name:    "idx_iam_session_expires_at",
+			Columns: []string{"expires_at"},
+			Where:   "revoked_at IS NULL",
+		},
+	},
+
 	Permissions: def.PermissionSet{
 		Read:   []string{"iam.session.read"},
 		Delete: []string{"iam.session.delete"},
@@ -401,6 +513,7 @@ var LoginAuditDefinition = def.SystemDefinition{
 			Label:    "Event",
 			Required: true,
 			Options:  []string{"login", "logout", "failed_login", "token_use", "session_revoked"},
+			MaxLen:   30,
 		},
 		{
 			Name:       "user_id",
@@ -443,6 +556,16 @@ var LoginAuditDefinition = def.SystemDefinition{
 		BeforeUpdate: []def.BeforeUpdateHook{&LoginAuditImmutableGuard{}},
 		BeforeDelete: []def.BeforeDeleteHook{&LoginAuditImmutableGuard{}},
 	},
+	Indexes: []def.IndexDef{
+		{
+			Name:    "idx_iam_login_audit_user_id",
+			Columns: []string{"tenant_id", "user_id"},
+			Where:   "user_id IS NOT NULL",
+		},
+		{Name: "idx_iam_login_audit_event", Columns: []string{"tenant_id", "event"}},
+		{Name: "idx_iam_login_audit_created_at", Columns: []string{"tenant_id", "created_at DESC"}},
+	},
+
 	Permissions: def.PermissionSet{
 		// No Create — records inserted directly by AuthService, not via API.
 		// No Write/Delete — append-only. Guards enforce this at the hook level too.

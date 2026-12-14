@@ -29,12 +29,75 @@ type FieldDef struct {
 	// default. The function is called once per record, not once globally.
 	Default func() any
 
+	// DefaultSQL is the DATABASE-level default for this column, as a raw SQL
+	// expression ("'draft'", "0", "now()", "'{}'::jsonb").
+	//
+	// [Default] and DefaultSQL answer different questions and both are needed.
+	// Default is a Go function: it can compute anything, it runs in the
+	// runtime pipeline, and it cannot be serialised into DDL — so a column
+	// whose only default is Default has no database default at all. Any write
+	// that bypasses the pipeline (a migration backfill, a maintenance script,
+	// a COPY) then produces a NULL where the application guarantees a value.
+	// business_expense.status is the live example: the definition declares
+	// Default returning "draft", the hand-written migration declares
+	// `DEFAULT 'draft'`, and the generator emitted neither — three sources,
+	// two of which disagreed.
+	//
+	// Set DefaultSQL when the database should carry the default. Set Default
+	// when the value must be computed per record. Setting both is legitimate
+	// and consistent as long as they agree; nothing checks that they do,
+	// because nothing can evaluate a Go closure at compile time.
+	//
+	// The expression is emitted verbatim into generated DDL. It must not
+	// reference other columns or tables.
+	DefaultSQL string
+
 	// Required causes the compiler to add a NOT NULL constraint (SQL) and a
 	// validation error when the field is absent on Create.
 	Required bool
 
 	// Unique causes the compiler to add a UNIQUE constraint.
+	// Unique adds a uniqueness guarantee for this field.
+	//
+	// For a tenant-scoped entity the constraint is on (tenant_id, field), not
+	// on the field alone. That is the only correct reading in a shared-schema
+	// multi-tenant database, and it is what every applied migration already
+	// does — iam_user's says so explicitly ("the same email can register in
+	// multiple tenants", CONSTRAINT uq_iam_user_tenant_email UNIQUE
+	// (tenant_id, email)). A global UNIQUE on such a column would both break
+	// that and leak across the tenant boundary: a constraint violation tells
+	// tenant A that some other tenant already holds the value.
+	//
+	// For a [ScopeSystem] entity, which has no tenant_id column, the
+	// constraint is on the field alone (platform_tenant.slug).
+	//
+	// For a composite unique constraint, or a partial one, declare an
+	// [IndexDef] with Unique: true instead.
 	Unique bool
+
+	// UniqueName overrides the generated name of this field's unique
+	// constraint.
+	//
+	// It exists for entities whose constraint already exists in deployed
+	// databases under a name the generator would not choose — iam_user's is
+	// "uq_iam_user_tenant_email", platform_tenant's is
+	// "uq_platform_tenant_slug". A constraint name is part of the schema:
+	// renaming one means dropping and recreating it on every installation, to
+	// change nothing. Declaring the existing name is additive and free.
+	//
+	// Empty uses the convention "uq_<table>_<field>".
+	UniqueName string
+
+	// CheckName overrides the generated name of the CHECK constraint derived
+	// from this field's Select option set or numeric Min/Max bound.
+	//
+	// Same purpose as [UniqueName]: platform_organization's depth bound is
+	// already deployed as "platform_organization_depth_nonneg", and renaming a
+	// live constraint to match a generator convention changes nothing while
+	// costing a migration on every installation.
+	//
+	// Empty uses the convention "<table>_<field>_check".
+	CheckName string
 
 	// Immutable marks the field as set-once: updates that include this field
 	// produce a BusinessError "immutable_field".
@@ -74,6 +137,23 @@ type FieldDef struct {
 	// FieldTypeLink or FieldTypeLinkList references. The compiler generates a
 	// FK constraint.
 	LinkTarget string
+
+	// LinkTargets is the set of entities a [FieldTypeDynamicLink] field may
+	// point at, as qualified names ("iam_user", "platform_organization").
+	//
+	// A polymorphic reference has no single target, so [LinkTarget] cannot
+	// describe one — which is why dynamic links were unusable before this
+	// field existed. Every name must resolve to a registered entity; a
+	// dynamic-link field declaring none is a compile error, because a
+	// reference whose permitted targets are unknown cannot be validated at
+	// all, and an unvalidatable reference is worse than an absent feature.
+	//
+	// Storage is two columns: the field's own name holds the target id, and
+	// "<field>_type" holds the target's qualified name, constrained by a
+	// CHECK to exactly this set. See [FieldTypeDynamicLink].
+	//
+	// Ignored for every other field type.
+	LinkTargets []string
 
 	// Series is the naming series pattern for FieldTypeNamingSeries fields.
 	// Format: "INV-{YYYY}-{SEQ:5}" where:

@@ -159,6 +159,14 @@ type Node struct {
 	// Defines the hierarchy structure in the referenced entity.
 	TreeParentField string
 
+	// DynamicTargets are the permitted targets of a polymorphic reference.
+	// Non-empty only on a NodeDynamicLink node.
+	DynamicTargets []DynamicTarget
+
+	// TypeFieldName is the companion column a polymorphic reference stores its
+	// target entity name in ("<field>_type").
+	TypeFieldName string
+
 	// StaticContent is display-only text for NodeStaticText nodes.
 	StaticContent string
 
@@ -341,6 +349,10 @@ const (
 
 	// ── Display (non-input) ───────────────────────────────────────────────────
 
+	// NodeDynamicLink is a polymorphic reference: a target-type selector plus
+	// a dependent record picker whose source follows the chosen type.
+	NodeDynamicLink NodeKind = "dynamic_link"
+
 	// NodeStaticText is display-only text (label, description block, divider).
 	// Not an input. StaticContent holds the display text.
 	NodeStaticText NodeKind = "static_text"
@@ -478,6 +490,33 @@ type DataSource struct {
 	ParentField string
 
 	// SearchParam is the query parameter name for keyword search (default: "keywords").
+	SearchParam string
+}
+
+// DynamicTarget is one permitted target of a polymorphic reference, carrying
+// everything a dependent picker needs for it: what to call it, and where to
+// look its records up.
+//
+// The renderer emits the target list as the options of a type selector, with
+// each option carrying its own route. Selecting a type fills a hidden field
+// with that route, and the id picker's source reads the hidden field — which is
+// how a single schema can offer a picker whose endpoint depends on an earlier
+// answer, without the client inventing URLs.
+type DynamicTarget struct {
+	// Name is the stored type value (the target entity's qualified name).
+	Name string
+
+	// Label is what the type selector shows.
+	Label string
+
+	// ListURL is the target's real, authenticated list route.
+	ListURL string
+
+	// LabelField is the field the id picker displays for this target.
+	LabelField string
+
+	// SearchParam is the query parameter the id picker appends for search,
+	// empty when this target cannot search server-side.
 	SearchParam string
 }
 

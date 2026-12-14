@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"strings"
 	"testing"
 
 	"awo.so/awo/def"
@@ -178,57 +179,172 @@ func TestEmitRoutes_Action_ExplicitMethod(t *testing.T) {
 	}
 }
 
-// TestBuildLookup_LabelFieldPriority verifies label field heuristic order.
-func TestBuildLookup_LabelFieldPriority(t *testing.T) {
-	// Target has both "code" and "title"; "name" takes priority per priority list.
+// TestDeriveDisplayField_Priority verifies the display-field priority order.
+// The heuristic lives in deriveDisplayField (and is stored on the target
+// schema as DisplayField); buildLookup only propagates it.
+func TestDeriveDisplayField_Priority(t *testing.T) {
+	// Target has both "code" and "title"; "code" takes priority per the list.
 	target := &EntitySchema{
 		QualifiedName: "mod_currency",
-		Label:         "Currency",
-		RoutePrefix:   "/api/v1/mod/currencies",
+		Fields: []def.FieldDef{
+			{Name: "title", Type: def.FieldTypeData},
+			{Name: "code", Type: def.FieldTypeData},
+		},
 		FieldsByName: map[string]def.FieldDef{
 			"code":  {Name: "code", Type: def.FieldTypeData},
 			"title": {Name: "title", Type: def.FieldTypeData},
 		},
 		SearchableFields: map[string]bool{},
 	}
-	lookup := buildLookup(target, false)
-	if lookup.LabelField != "code" {
-		t.Errorf("expected LabelField=code (before title), got %q", lookup.LabelField)
+	if got := deriveDisplayField(target); got != "code" {
+		t.Errorf("expected DisplayField=code (before title), got %q", got)
 	}
 }
 
-// TestBuildLookup_FallbackToSearchable verifies Searchable field fallback.
-func TestBuildLookup_FallbackToSearchable(t *testing.T) {
+// TestDeriveDisplayField_FallbackToSearchable verifies the Searchable fallback.
+func TestDeriveDisplayField_FallbackToSearchable(t *testing.T) {
 	target := &EntitySchema{
 		QualifiedName: "mod_tag",
-		Label:         "Tag",
-		RoutePrefix:   "/api/v1/mod/tags",
+		Fields: []def.FieldDef{
+			{Name: "slug", Type: def.FieldTypeData, Searchable: true},
+		},
 		FieldsByName: map[string]def.FieldDef{
 			"slug": {Name: "slug", Type: def.FieldTypeData, Searchable: true},
 		},
 		SearchableFields: map[string]bool{"slug": true},
 	}
-	lookup := buildLookup(target, false)
-	// None of name/code/title/label/full_name/account_name → falls back to Searchable.
-	if lookup.LabelField != "slug" {
-		t.Errorf("expected LabelField=slug (searchable fallback), got %q", lookup.LabelField)
+	// None of name/code/title/label/full_name/account_name → Searchable fallback.
+	if got := deriveDisplayField(target); got != "slug" {
+		t.Errorf("expected DisplayField=slug (searchable fallback), got %q", got)
 	}
 }
 
-// TestBuildLookup_FallbackToID verifies id fallback when no candidates.
-func TestBuildLookup_FallbackToID(t *testing.T) {
+// TestDeriveDisplayField_SearchableFallbackIsDeterministic pins the one
+// property the previous map-iteration implementation could not provide: with
+// several searchable fields and no priority-list match, the FIRST searchable
+// field in declaration order wins, the same way on every run. Map iteration
+// made this vary, which varied the generated picker label and the SDUI cache
+// fingerprint with it.
+func TestDeriveDisplayField_SearchableFallbackIsDeterministic(t *testing.T) {
 	target := &EntitySchema{
 		QualifiedName: "mod_tag",
-		Label:         "Tag",
-		RoutePrefix:   "/api/v1/mod/tags",
+		Fields: []def.FieldDef{
+			{Name: "slug", Type: def.FieldTypeData, Searchable: true},
+			{Name: "alias", Type: def.FieldTypeData, Searchable: true},
+			{Name: "ref", Type: def.FieldTypeData, Searchable: true},
+		},
+		FieldsByName:     map[string]def.FieldDef{},
+		SearchableFields: map[string]bool{"slug": true, "alias": true, "ref": true},
+	}
+	for i := 0; i < 50; i++ {
+		if got := deriveDisplayField(target); got != "slug" {
+			t.Fatalf("iteration %d: expected the first declared searchable field "+
+				"(slug), got %q — display field must not depend on map order", i, got)
+		}
+	}
+}
+
+// TestDeriveDisplayField_SkipsSensitive verifies a Sensitive field is never
+// chosen as the display label, even when its name is top of the priority list
+// — the API strips it from every response, so a picker bound to it would show
+// nothing and a ?q= search over it would read a withheld value by substring.
+func TestDeriveDisplayField_SkipsSensitive(t *testing.T) {
+	target := &EntitySchema{
+		QualifiedName: "mod_secret",
+		Fields: []def.FieldDef{
+			{Name: "name", Type: def.FieldTypeData, Sensitive: true},
+			{Name: "ref", Type: def.FieldTypeData, Searchable: true},
+		},
+		FieldsByName: map[string]def.FieldDef{
+			"name": {Name: "name", Type: def.FieldTypeData, Sensitive: true},
+			"ref":  {Name: "ref", Type: def.FieldTypeData, Searchable: true},
+		},
+		SearchableFields: map[string]bool{"ref": true},
+	}
+	if got := deriveDisplayField(target); got != "ref" {
+		t.Errorf("expected DisplayField=ref (name is Sensitive), got %q", got)
+	}
+}
+
+// TestDeriveDisplayField_FallbackToID verifies the id fallback.
+func TestDeriveDisplayField_FallbackToID(t *testing.T) {
+	target := &EntitySchema{
+		QualifiedName: "mod_tag",
+		Fields: []def.FieldDef{
+			{Name: "value", Type: def.FieldTypeData},
+		},
 		FieldsByName: map[string]def.FieldDef{
 			"value": {Name: "value", Type: def.FieldTypeData},
 		},
 		SearchableFields: map[string]bool{},
 	}
-	lookup := buildLookup(target, false)
-	if lookup.LabelField != "id" {
-		t.Errorf("expected LabelField=id fallback, got %q", lookup.LabelField)
+	if got := deriveDisplayField(target); got != "id" {
+		t.Errorf("expected DisplayField=id fallback, got %q", got)
+	}
+}
+
+// TestDeriveSearchFields verifies which columns a ?q= search covers: every
+// non-Sensitive text field that is Searchable or is the display field, in
+// declaration order, and nothing else.
+func TestDeriveSearchFields(t *testing.T) {
+	es := &EntitySchema{
+		QualifiedName: "mod_thing",
+		Fields: []def.FieldDef{
+			{Name: "name", Type: def.FieldTypeData},                       // display field
+			{Name: "note", Type: def.FieldTypeLongText, Searchable: true}, // searchable text
+			{Name: "secret", Type: def.FieldTypeData, Searchable: true, Sensitive: true},
+			{Name: "amount", Type: def.FieldTypeCurrency, Searchable: true}, // not text
+			{Name: "owner", Type: def.FieldTypeLink, Searchable: true, LinkTarget: "mod_thing"},
+			{Name: "untouched", Type: def.FieldTypeData}, // neither
+		},
+		FieldsByName:     map[string]def.FieldDef{"name": {Name: "name", Type: def.FieldTypeData}},
+		SearchableFields: map[string]bool{},
+	}
+	es.DisplayField = deriveDisplayField(es)
+	got := deriveSearchFields(es)
+	want := []string{"name", "note"}
+	if len(got) != len(want) {
+		t.Fatalf("expected search fields %v, got %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("expected search fields %v (declaration order), got %v", want, got)
+		}
+	}
+}
+
+// TestBuildLookup_SearchContract verifies the picker's data contract: the
+// target entity's real list route with no query string and no tenant
+// parameter, plus the ?q= search parameter only when the target can serve it.
+func TestBuildLookup_SearchContract(t *testing.T) {
+	searchable := &EntitySchema{
+		QualifiedName: "mod_currency",
+		RoutePrefix:   "/api/v1/mod/currencies",
+		DisplayField:  "code",
+		SearchFields:  []string{"code"},
+	}
+	l := buildLookup(searchable, false)
+	if l.SearchURL != "/api/v1/mod/currencies" {
+		t.Errorf("picker must load options from the target's own list route, got %q", l.SearchURL)
+	}
+	if strings.Contains(l.SearchURL, "tenant_id") {
+		t.Errorf("the picker URL must carry no client-supplied tenant: %q", l.SearchURL)
+	}
+	if l.SearchParam != SearchQueryParam {
+		t.Errorf("a target with search fields must advertise ?%s=, got %q", SearchQueryParam, l.SearchParam)
+	}
+	if l.LabelField != "code" {
+		t.Errorf("LabelField must propagate the target's DisplayField, got %q", l.LabelField)
+	}
+
+	unsearchable := &EntitySchema{
+		QualifiedName: "mod_opaque",
+		RoutePrefix:   "/api/v1/mod/opaques",
+		DisplayField:  "id",
+	}
+	if p := buildLookup(unsearchable, false).SearchParam; p != "" {
+		t.Errorf("a target with no searchable field must not advertise a search "+
+			"parameter (sending ?q= there is a 400), got %q", p)
 	}
 }
 

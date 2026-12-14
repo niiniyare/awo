@@ -27,15 +27,12 @@ var NotificationDef = def.SystemDefinition{
 	Label:       "Notification",
 	LabelPlural: "Notifications",
 
+	// tenant_id is NOT declared as a field: the framework emits it for every
+	// tenant-scoped entity. Declaring it again lands it in the generated
+	// column list twice and every INSERT fails with `column "tenant_id"
+	// specified more than once` — see platform_org_assignment, where exactly
+	// that was live. registry.BuildFrom rejects the collision now.
 	Fields: []def.FieldDef{
-		{
-			Name:       "tenant_id",
-			Type:       def.FieldTypeLink,
-			Label:      "Tenant",
-			LinkTarget: "platform_tenant",
-			Required:   true,
-			Immutable:  true,
-		},
 		{
 			Name:       "recipient_id",
 			Type:       def.FieldTypeLink,

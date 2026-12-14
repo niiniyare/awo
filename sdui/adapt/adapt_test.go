@@ -10,6 +10,7 @@ import (
 	"awo.so/awo/def"
 	"awo.so/awo/registry"
 	"awo.so/awo/sdui/adapt"
+	"awo.so/awo/sdui/generator"
 )
 
 // ── test helpers ──────────────────────────────────────────────────────────────
@@ -563,5 +564,101 @@ func TestRolesFingerprint_DifferentRoles(t *testing.T) {
 	fp2 := adapt.RolesFingerprint(stubViewer{roles: []string{"role:finance.ar"}})
 	if fp1 == fp2 {
 		t.Fatal("different roles must produce different fingerprints")
+	}
+}
+
+// ── link picker search contract ──────────────────────────────────────────────
+
+// The adapter is the only place CompiledLookup.SearchParam reaches the widget
+// tree. If it is dropped here the renderer emits no remote-search API and
+// every generated picker silently searches only its first loaded page — the
+// defect MVP Sprint 2 closes.
+func TestFromCompiled_WiresTheLinkPickerSearchContract(t *testing.T) {
+	target := &compiler.EntitySchema{
+		QualifiedName: "iam_user",
+		Label:         "User",
+		RoutePrefix:   "/api/v1/iam/users",
+		DisplayField:  "full_name",
+		SearchFields:  []string{"full_name", "email"},
+	}
+	es := &compiler.EntitySchema{
+		QualifiedName: "business_thing",
+		Label:         "Thing",
+		LabelPlural:   "Things",
+		Module:        "business",
+		APIResource:   "things",
+		RoutePrefix:   "/api/v1/business/things",
+		Fields: []def.FieldDef{
+			{Name: "owner", Type: def.FieldTypeLink, Label: "Owner", LinkTarget: "iam_user"},
+		},
+		FieldsByName: map[string]def.FieldDef{
+			"owner": {Name: "owner", Type: def.FieldTypeLink, Label: "Owner", LinkTarget: "iam_user"},
+		},
+		FieldLookups: map[string]*compiler.CompiledLookup{
+			"owner": {
+				TargetQualifiedName: "iam_user",
+				SearchURL:           target.RoutePrefix,
+				SearchParam:         compiler.SearchQueryParam,
+				ValueField:          "id",
+				LabelField:          "full_name",
+			},
+		},
+	}
+
+	gs := adapt.FromCompiled(es)
+	var owner *generator.FieldDef
+	for i := range gs.Fields {
+		if gs.Fields[i].Name == "owner" {
+			owner = &gs.Fields[i]
+		}
+	}
+	if owner == nil {
+		t.Fatal("the Link field must survive adaptation")
+	}
+	if owner.DataSource == nil {
+		t.Fatal("a Link field with a compiled lookup must carry a DataSource")
+	}
+	if owner.DataSource.URL != "/api/v1/iam/users" {
+		t.Errorf("the picker must load from the target's real list route, got %q", owner.DataSource.URL)
+	}
+	if strings.Contains(owner.DataSource.URL, "tenant_id") {
+		t.Errorf("the picker URL must carry no client-supplied tenant: %q", owner.DataSource.URL)
+	}
+	if owner.DataSource.SearchParam != compiler.SearchQueryParam {
+		t.Errorf("SearchParam must reach the widget tree, got %q", owner.DataSource.SearchParam)
+	}
+	if owner.DataSource.LabelField != "full_name" {
+		t.Errorf("expected the target's display field as the label, got %q", owner.DataSource.LabelField)
+	}
+}
+
+// A target that cannot serve ?q= must not advertise a search parameter: its
+// list route answers that request with a 400.
+func TestFromCompiled_OmitsSearchParamWhenTheLookupHasNone(t *testing.T) {
+	es := &compiler.EntitySchema{
+		QualifiedName: "business_thing",
+		Module:        "business",
+		APIResource:   "things",
+		RoutePrefix:   "/api/v1/business/things",
+		Fields: []def.FieldDef{
+			{Name: "owner", Type: def.FieldTypeLink, Label: "Owner", LinkTarget: "mod_opaque"},
+		},
+		FieldsByName: map[string]def.FieldDef{
+			"owner": {Name: "owner", Type: def.FieldTypeLink, Label: "Owner", LinkTarget: "mod_opaque"},
+		},
+		FieldLookups: map[string]*compiler.CompiledLookup{
+			"owner": {
+				TargetQualifiedName: "mod_opaque",
+				SearchURL:           "/api/v1/mod/opaques",
+				ValueField:          "id",
+				LabelField:          "id",
+			},
+		},
+	}
+	gs := adapt.FromCompiled(es)
+	for _, f := range gs.Fields {
+		if f.Name == "owner" && f.DataSource != nil && f.DataSource.SearchParam != "" {
+			t.Errorf("expected no search parameter, got %q", f.DataSource.SearchParam)
+		}
 	}
 }

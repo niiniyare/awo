@@ -52,6 +52,16 @@ func runMigrate(args []string) error {
 		rest = args[1:]
 	}
 
+	// generate is handled before the migration runner is built: it compares
+	// entity metadata with the live database and writes a file, so it needs
+	// neither the migration source nor the applied-version ledger. Building
+	// the runner for it would open a connection it never uses and would fail
+	// on a dirty migration state that has nothing to do with generating.
+	if sub == "generate" {
+		gf, genArgs := parseGlobalFlags(rest)
+		return runMigrateGenerate(gf, genArgs)
+	}
+
 	dbURL := os.Getenv("DATABASE_URL")
 	for i := 0; i < len(rest); i++ {
 		if rest[i] == "--db" && i+1 < len(rest) {

@@ -1,5 +1,17 @@
 package generator_test
 
+// The generator is now a file-layout adapter over awo/dbschema, so these tests
+// cover exactly that: which files are produced, in what order, and that the
+// package no longer carries a second copy of the metadata→PostgreSQL mapping.
+//
+// What each field type means in SQL, how constraints and indexes are derived,
+// and whether generation is deterministic are tested where that mapping lives,
+// in dbschema/build_test.go. Asserting them again here by string-matching the
+// rendered output is what let the previous version of this package drift: it
+// had forty passing tests over DDL that could not be used — it omitted the
+// custom_fields column every read of every system entity selects, and emitted
+// a global UNIQUE where the real schema has a tenant-scoped one.
+
 import (
 	"strings"
 	"testing"
@@ -10,634 +22,213 @@ import (
 	"awo.so/awo/registry"
 )
 
-// buildTestSchema compiles a minimal set of entity definitions into a CompiledSchema.
-func buildTestSchema(t *testing.T, defs ...def.EntityDefinition) *compiler.CompiledSchema {
+func compileDefs(t *testing.T, defs ...def.EntityDefinition) *compiler.CompiledSchema {
 	t.Helper()
-	reg, err := registry.BuildFrom(defsSlice(defs))
+	reg, err := registry.BuildFrom(defs)
 	if err != nil {
 		t.Fatalf("registry.BuildFrom: %v", err)
 	}
-	schema, err := compiler.Compile(reg)
+	cs, err := compiler.Compile(reg)
 	if err != nil {
 		t.Fatalf("compiler.Compile: %v", err)
 	}
-	return schema
+	return cs
 }
 
-func defsSlice(defs []def.EntityDefinition) []def.EntityDefinition { return defs }
-
-// minimalEntity returns a SystemDefinition with defaults set.
-func minimalEntity(name, module string, fields ...def.FieldDef) *def.SystemDefinition {
+func thing(name string, fields ...def.FieldDef) *def.SystemDefinition {
 	return &def.SystemDefinition{
-		Name:   name,
-		Module: module,
+		Name: name, Module: "business",
+		Label: name, LabelPlural: name + "s",
 		Fields: fields,
 	}
 }
 
-func TestGenerate_ReturnsInfraFile(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, err := generator.Generate(schema, generator.Options{})
+func generate(t *testing.T, defs ...def.EntityDefinition) *generator.Plan {
+	t.Helper()
+	plan, err := generator.Generate(compileDefs(t, defs...), generator.Options{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Generate: %v", err)
 	}
-	if len(plan.Files) < 1 {
-		t.Fatal("expected at least one file")
-	}
-	infra := plan.Files[0]
-	if !strings.Contains(infra.Name, "infrastructure") {
-		t.Errorf("first file should be infrastructure, got %q", infra.Name)
-	}
-	if !strings.Contains(infra.SQL, "current_tenant_id") {
-		t.Error("infrastructure file should define current_tenant_id()")
-	}
-	if !strings.Contains(infra.SQL, "set_tenant_context") {
-		t.Error("infrastructure file should define set_tenant_context()")
-	}
-	if !strings.Contains(infra.SQL, "awo_set_updated_at") {
-		t.Error("infrastructure file should define awo_set_updated_at()")
-	}
-	if !strings.Contains(infra.SQL, "pg_trgm") {
-		t.Error("infrastructure file should create pg_trgm extension")
-	}
+	return plan
 }
 
-func TestGenerate_EntityFile_StandardColumns(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
+func TestGenerate_FirstFileIsPrerequisitesAndCreatesNothing(t *testing.T) {
+	plan := generate(t, thing("alpha", def.FieldDef{Name: "code", Type: def.FieldTypeData}))
+	if len(plan.Files) < 2 {
+		t.Fatalf("expected a prerequisites file plus one per entity, got %d", len(plan.Files))
 	}
-	var entityFile *generator.MigrationFile
-	for i := range plan.Files {
-		if strings.Contains(plan.Files[i].Name, "test_widget") {
-			entityFile = &plan.Files[i]
-			break
+
+	first := plan.Files[0]
+	if !strings.Contains(first.Name, "awo_prerequisites") {
+		t.Errorf("the first file must be the prerequisites note, got %q", first.Name)
+	}
+
+	// The whole point: it documents the dependency instead of satisfying it a
+	// second time. A duplicate definition of set_tenant_context() or the
+	// updated_at trigger function is a second source of truth, and the two
+	// drift — which is exactly what happened before.
+	for _, forbidden := range []string{
+		"CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", "CREATE TABLE", "CREATE EXTENSION",
+	} {
+		if strings.Contains(first.SQL, forbidden) {
+			t.Errorf("the prerequisites file must create nothing, found %q", forbidden)
 		}
 	}
-	if entityFile == nil {
-		t.Fatal("expected entity file for test_widget")
-	}
-	sql := entityFile.SQL
-	for _, col := range []string{"id", "tenant_id", "created_at", "updated_at", "deleted_at"} {
-		if !strings.Contains(sql, col) {
-			t.Errorf("standard column %q missing from generated SQL", col)
+	// It must still name what has to be applied first, or it is useless.
+	for _, want := range []string{"set_tenant_context", "set_updated_at", "pg_trgm", "platform_tenant"} {
+		if !strings.Contains(first.SQL, want) {
+			t.Errorf("the prerequisites file must name %q as a dependency", want)
 		}
 	}
 }
 
-func TestGenerate_EntityFile_PrimaryKey(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "PRIMARY KEY") {
-		t.Error("generated SQL should have PRIMARY KEY")
+func TestGenerate_OneFilePerSystemEntity(t *testing.T) {
+	plan := generate(t,
+		thing("alpha", def.FieldDef{Name: "code", Type: def.FieldTypeData}),
+		thing("beta", def.FieldDef{Name: "code", Type: def.FieldTypeData}),
+	)
+	if len(plan.Files) != 3 {
+		t.Fatalf("expected prerequisites + 2 entity files, got %d", len(plan.Files))
 	}
-	if !strings.Contains(sql, "gen_random_uuid()") {
-		t.Error("id should default to gen_random_uuid()")
+	var names []string
+	for _, f := range plan.Files {
+		names = append(names, f.Name)
 	}
-}
-
-func TestGenerate_EntityFile_RLS(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "ENABLE ROW LEVEL SECURITY") {
-		t.Error("RLS not enabled")
-	}
-	if !strings.Contains(sql, "current_tenant_id()") {
-		t.Error("RLS policy should use current_tenant_id()")
-	}
-}
-
-func TestGenerate_EntityFile_UpdatedAtTrigger(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "awo_set_updated_at") {
-		t.Error("updated_at trigger missing")
-	}
-	if !strings.Contains(sql, "BEFORE UPDATE") {
-		t.Error("trigger should fire BEFORE UPDATE")
-	}
-}
-
-func TestGenerate_FieldType_Data(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "code", Type: def.FieldTypeData},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "VARCHAR(255)") {
-		t.Errorf("FieldTypeData default should be VARCHAR(255), got:\n%s", sql)
-	}
-}
-
-func TestGenerate_FieldType_Data_MaxLen(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "code", Type: def.FieldTypeData, MaxLen: 50},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "VARCHAR(50)") {
-		t.Errorf("MaxLen=50 should produce VARCHAR(50)")
-	}
-}
-
-func TestGenerate_FieldType_SmallText(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "note", Type: def.FieldTypeSmallText},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "VARCHAR(1024)") {
-		t.Error("FieldTypeSmallText should produce VARCHAR(1024)")
-	}
-}
-
-func TestGenerate_FieldType_LongText(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "body", Type: def.FieldTypeLongText},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "TEXT") {
-		t.Error("FieldTypeLongText should produce TEXT")
-	}
-}
-
-func TestGenerate_FieldType_Int(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "qty", Type: def.FieldTypeInt},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "BIGINT") {
-		t.Error("FieldTypeInt should produce BIGINT")
-	}
-}
-
-func TestGenerate_FieldType_Float(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "rate", Type: def.FieldTypeFloat},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "DOUBLE PRECISION") {
-		t.Error("FieldTypeFloat should produce DOUBLE PRECISION")
-	}
-}
-
-func TestGenerate_FieldType_Currency(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "value", Type: def.FieldTypeCurrency},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "NUMERIC(20,4)") {
-		t.Error("FieldTypeCurrency should produce NUMERIC(20,4)")
-	}
-}
-
-func TestGenerate_FieldType_Bool(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "active", Type: def.FieldTypeBool},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "BOOLEAN NOT NULL DEFAULT FALSE") {
-		t.Error("FieldTypeBool should produce BOOLEAN NOT NULL DEFAULT FALSE")
-	}
-}
-
-func TestGenerate_FieldType_Date(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "due_date", Type: def.FieldTypeDate},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "DATE") {
-		t.Error("FieldTypeDate should produce DATE")
-	}
-}
-
-func TestGenerate_FieldType_DateTime(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "posted_at", Type: def.FieldTypeDateTime},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "TIMESTAMPTZ") {
-		t.Error("FieldTypeDateTime should produce TIMESTAMPTZ")
-	}
-}
-
-func TestGenerate_FieldType_Select_WithCheck(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "status", Type: def.FieldTypeSelect, Options: []string{"draft", "active", "archived"}},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "VARCHAR(100)") {
-		t.Error("FieldTypeSelect should produce VARCHAR(100)")
-	}
-	if !strings.Contains(sql, "CHECK") {
-		t.Error("FieldTypeSelect with options should produce CHECK constraint")
-	}
-	if !strings.Contains(sql, "'draft'") || !strings.Contains(sql, "'active'") {
-		t.Error("CHECK constraint should include options")
-	}
-}
-
-func TestGenerate_FieldType_MultiSelect(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "tags", Type: def.FieldTypeMultiSelect},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "TEXT[]") {
-		t.Error("FieldTypeMultiSelect should produce TEXT[]")
-	}
-}
-
-func TestGenerate_FieldType_NamingSeries(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "doc_no", Type: def.FieldTypeNamingSeries, Series: "WID-{YYYY}-{SEQ:5}"},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "VARCHAR(100)") {
-		t.Error("FieldTypeNamingSeries should produce VARCHAR(100)")
-	}
-}
-
-func TestGenerate_FieldType_JSON(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "meta", Type: def.FieldTypeJSON},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "JSONB") {
-		t.Error("FieldTypeJSON should produce JSONB")
-	}
-}
-
-func TestGenerate_FieldType_Link(t *testing.T) {
-	target := minimalEntity("category", "test")
-	source := &def.SystemDefinition{
-		Name:   "item",
-		Module: "test",
-		Fields: []def.FieldDef{
-			{Name: "category_id", Type: def.FieldTypeLink, LinkTarget: "test_category"},
-		},
-	}
-	schema := buildTestSchema(t, target, source)
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_item")
-	if !strings.Contains(sql, "UUID") {
-		t.Error("FieldTypeLink should produce UUID column")
-	}
-	if !strings.Contains(sql, "REFERENCES") {
-		t.Error("FieldTypeLink should produce REFERENCES FK")
-	}
-	if !strings.Contains(sql, "test_category") {
-		t.Error("FK should reference test_category")
-	}
-}
-
-func TestGenerate_FieldType_LinkList(t *testing.T) {
-	target := minimalEntity("tag", "test")
-	source := &def.SystemDefinition{
-		Name:   "widget",
-		Module: "test",
-		Fields: []def.FieldDef{
-			{Name: "tag_ids", Type: def.FieldTypeLinkList, LinkTarget: "test_tag"},
-		},
-	}
-	schema := buildTestSchema(t, target, source)
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "UUID[]") {
-		t.Error("FieldTypeLinkList should produce UUID[]")
-	}
-}
-
-func TestGenerate_Required_NotNull(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "name", Type: def.FieldTypeData, Required: true},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "NOT NULL") {
-		t.Error("Required field should produce NOT NULL")
-	}
-}
-
-func TestGenerate_Unique_Constraint(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "code", Type: def.FieldTypeData, Unique: true},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "UNIQUE") {
-		t.Error("Unique field should produce UNIQUE constraint")
-	}
-}
-
-func TestGenerate_Searchable_GINIndex(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "name", Type: def.FieldTypeData, Searchable: true},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "GIN") {
-		t.Error("Searchable field should produce GIN index")
-	}
-	if !strings.Contains(sql, "gin_trgm_ops") {
-		t.Error("GIN index should use gin_trgm_ops")
-	}
-}
-
-func TestGenerate_Link_FKIndex(t *testing.T) {
-	target := minimalEntity("category", "test")
-	source := &def.SystemDefinition{
-		Name:   "item",
-		Module: "test",
-		Fields: []def.FieldDef{
-			{Name: "category_id", Type: def.FieldTypeLink, LinkTarget: "test_category"},
-		},
-	}
-	schema := buildTestSchema(t, target, source)
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_item")
-	if !strings.Contains(sql, "CREATE INDEX") {
-		t.Error("Link field should produce an index")
-	}
-	if !strings.Contains(sql, "category_id") {
-		t.Error("FK index should reference category_id")
-	}
-}
-
-func TestGenerate_AllowAudit_True(t *testing.T) {
-	// DisableAudit defaults to false → AllowAudit() returns true.
-	d := minimalEntity("widget", "test")
-	schema := buildTestSchema(t, d)
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "awo_audit_log") {
-		t.Error("AllowAudit=true should produce audit trigger referencing awo_audit_log")
-	}
-}
-
-func TestGenerate_AllowAudit_False(t *testing.T) {
-	d := &def.SystemDefinition{
-		Name:         "log",
-		Module:       "test",
-		DisableAudit: true,
-	}
-	schema := buildTestSchema(t, d)
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_log")
-	if strings.Contains(sql, "awo_audit_log") {
-		t.Error("DisableAudit=true should NOT produce audit trigger")
+	joined := strings.Join(names, " ")
+	for _, want := range []string{"business_alpha", "business_beta"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected a file for %s, got %v", want, names)
+		}
 	}
 }
 
 func TestGenerate_SequenceNumbering(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, _ := generator.Generate(schema, generator.Options{StartSeq: 5})
-	if !strings.HasPrefix(plan.Files[0].Name, "000005_") {
-		t.Errorf("first file should start at seq 5, got %q", plan.Files[0].Name)
-	}
-	if !strings.HasPrefix(plan.Files[1].Name, "000006_") {
-		t.Errorf("second file should be seq 6, got %q", plan.Files[1].Name)
-	}
-}
-
-func TestGenerate_CustomDefinition_Skipped(t *testing.T) {
-	custom := &def.CustomDefinition{
-		Name:   "widget",
-		Module: "test",
-	}
-	schema := buildTestSchema(t, custom)
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Only the infra file — no entity file for custom definitions.
-	for _, f := range plan.Files {
-		if strings.Contains(f.Name, "test_widget") {
-			t.Error("CustomDefinition should not produce a migration file")
-		}
-	}
-}
-
-func TestGenerate_TableNameInSQL(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("invoice", "finance"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "finance_invoice")
-	if !strings.Contains(sql, "finance_invoice") {
-		t.Error("generated SQL should reference the entity's qualified name as table name")
-	}
-}
-
-func TestGenerate_FieldDescription_Comment(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test",
-		def.FieldDef{Name: "note", Type: def.FieldTypeData, Description: "A test note field"},
-	))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "test_widget")
-	if !strings.Contains(sql, "A test note field") {
-		t.Error("field Description should appear as a SQL comment")
-	}
-}
-
-func TestGenerate_MultipleEntities_FileCount(t *testing.T) {
-	schema := buildTestSchema(t,
-		minimalEntity("alpha", "test"),
-		minimalEntity("beta", "test"),
-		minimalEntity("gamma", "test"),
+	plan, err := generator.Generate(
+		compileDefs(t, thing("alpha", def.FieldDef{Name: "code", Type: def.FieldTypeData})),
+		generator.Options{StartSeq: 42},
 	)
-	plan, err := generator.Generate(schema, generator.Options{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Generate: %v", err)
 	}
-	// 1 infra + 3 entity files = 4
-	if len(plan.Files) != 4 {
-		t.Errorf("expected 4 files, got %d", len(plan.Files))
+	if !strings.HasPrefix(plan.Files[0].Name, "000042_") {
+		t.Errorf("StartSeq must set the first sequence number, got %q", plan.Files[0].Name)
 	}
-}
-
-// systemEntity returns a SystemDefinition with ScopeSystem set.
-func systemEntity(name, module string, fields ...def.FieldDef) *def.SystemDefinition {
-	return &def.SystemDefinition{
-		Name:   name,
-		Module: module,
-		Scope:  def.ScopeSystem,
-		Fields: fields,
+	if !strings.HasPrefix(plan.Files[1].Name, "000043_") {
+		t.Errorf("sequence numbers must increment, got %q", plan.Files[1].Name)
 	}
 }
 
-func TestGenerate_ScopeSystem_NoTenantID(t *testing.T) {
-	schema := buildTestSchema(t, systemEntity("currency", "finance"))
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sql := findEntitySQL(plan, "finance_currency")
-	if sql == "" {
-		t.Fatal("expected migration file for finance_currency")
-	}
-	if strings.Contains(sql, "tenant_id") {
-		t.Error("ScopeSystem entity must NOT have tenant_id column")
-	}
-	if strings.Contains(sql, "platform_tenant") {
-		t.Error("ScopeSystem entity must NOT reference platform_tenant")
-	}
-}
+// A referenced table has to be created before the table whose foreign key
+// points at it, or the files cannot be applied in the order they are numbered.
+func TestGenerate_DependencyOrder(t *testing.T) {
+	target := thing("owner", def.FieldDef{Name: "name", Type: def.FieldTypeData})
+	child := thing("item", def.FieldDef{
+		Name: "owner_ref", Type: def.FieldTypeLink, LinkTarget: "business_owner",
+	})
 
-func TestGenerate_ScopeSystem_NoRLS(t *testing.T) {
-	schema := buildTestSchema(t, systemEntity("currency", "finance"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "finance_currency")
-	if strings.Contains(sql, "ROW LEVEL SECURITY") {
-		t.Error("ScopeSystem entity must NOT have RLS enabled")
-	}
-	if strings.Contains(sql, "CREATE POLICY") {
-		t.Error("ScopeSystem entity must NOT have tenant isolation policy")
-	}
-	if strings.Contains(sql, "current_tenant_id()") {
-		t.Error("ScopeSystem entity must NOT reference current_tenant_id() in policy")
-	}
-}
-
-func TestGenerate_ScopeSystem_NoTenantIndex(t *testing.T) {
-	schema := buildTestSchema(t, systemEntity("currency", "finance"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "finance_currency")
-	if strings.Contains(sql, "tenant_id_idx") {
-		t.Error("ScopeSystem entity must NOT have tenant_id index")
-	}
-}
-
-func TestGenerate_ScopeSystem_HasUpdatedAtTrigger(t *testing.T) {
-	schema := buildTestSchema(t, systemEntity("currency", "finance"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "finance_currency")
-	if !strings.Contains(sql, "awo_set_updated_at") {
-		t.Error("ScopeSystem entity still needs updated_at trigger")
-	}
-}
-
-func TestGenerate_ScopeTenant_HasTenantIDAndRLS(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("invoice", "finance"))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "finance_invoice")
-	if !strings.Contains(sql, "tenant_id") {
-		t.Error("ScopeTenant entity must have tenant_id column")
-	}
-	if !strings.Contains(sql, "ROW LEVEL SECURITY") {
-		t.Error("ScopeTenant entity must have RLS enabled")
-	}
-	if !strings.Contains(sql, "CREATE POLICY") {
-		t.Error("ScopeTenant entity must have tenant isolation policy")
-	}
-}
-
-func TestGenerate_InfraFile_HasAuditLogStub(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	infra := plan.Files[0]
-	if !strings.Contains(infra.SQL, "awo_audit_log") {
-		t.Error("infrastructure file should define awo_audit_log() stub trigger function")
-	}
-}
-
-// findEntitySQL searches the plan for a file containing the entity name and returns its SQL.
-func findEntitySQL(plan *generator.Plan, entityName string) string {
-	for _, f := range plan.Files {
-		if strings.Contains(f.Name, entityName) {
-			return f.SQL
+	plan := generate(t, child, target)
+	ownerAt, itemAt := -1, -1
+	for i, f := range plan.Files {
+		switch {
+		case strings.HasSuffix(f.Name, "business_owner"):
+			ownerAt = i
+		case strings.HasSuffix(f.Name, "business_item"):
+			itemAt = i
 		}
 	}
-	return ""
-}
-
-// orgScopedEntity returns a SystemDefinition with ScopeOrganization set.
-func orgScopedEntity(name, module string, scope def.Scope, fields ...def.FieldDef) *def.SystemDefinition {
-	return &def.SystemDefinition{
-		Name:   name,
-		Module: module,
-		Scope:  scope,
-		Fields: fields,
+	if ownerAt < 0 || itemAt < 0 {
+		t.Fatalf("both entities must be generated, got owner=%d item=%d", ownerAt, itemAt)
+	}
+	if ownerAt > itemAt {
+		t.Error("business_owner is referenced by business_item and must come first")
 	}
 }
 
-func TestGenerate_ScopeOrganization_RLSPolicy(t *testing.T) {
-	schema := buildTestSchema(t, orgScopedEntity("budget", "finance", def.ScopeOrganization))
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
+func TestGenerate_SkipsEntitiesWithNoGeneratedTable(t *testing.T) {
+	system := thing("alpha", def.FieldDef{Name: "code", Type: def.FieldTypeData})
+	external := &def.SystemDefinition{
+		Name: "handmade", Module: "business", ExternalSchema: true,
+		Fields: []def.FieldDef{{Name: "code", Type: def.FieldTypeData}},
 	}
-	sql := findEntitySQL(plan, "finance_budget")
-	if !strings.Contains(sql, "org_isolation") {
-		t.Error("ScopeOrganization entity must have org isolation policy")
+	custom := &def.CustomDefinition{
+		Name: "flexible", Module: "business",
+		Fields: []def.FieldDef{{Name: "code", Type: def.FieldTypeData}},
 	}
-	if !strings.Contains(sql, "current_org_id()") {
-		t.Error("ScopeOrganization RLS policy must use current_org_id()")
+
+	plan := generate(t, system, external, custom)
+	joined := ""
+	for _, f := range plan.Files {
+		joined += f.Name + " "
+	}
+	if !strings.Contains(joined, "business_alpha") {
+		t.Error("an ordinary system entity must be generated")
+	}
+	if strings.Contains(joined, "business_handmade") {
+		t.Error("an ExternalSchema entity's table is hand-maintained and must not be generated")
+	}
+	if strings.Contains(joined, "business_flexible") {
+		t.Error("a custom entity shares custom_entity_records and must not be generated")
 	}
 }
 
-func TestGenerate_ScopeOrganization_OrgIDIndex(t *testing.T) {
-	schema := buildTestSchema(t, orgScopedEntity("budget", "finance", def.ScopeOrganization))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "finance_budget")
-	if !strings.Contains(sql, "tenant_id, org_id") {
-		t.Error("ScopeOrganization entity must have composite (tenant_id, org_id) index")
+// The column contract contrib/pgx reads, visible in the emitted SQL. This is
+// the one output assertion worth keeping here, because its absence is what made
+// the previous generator's output unusable rather than merely different.
+func TestGenerate_EmittedTableCarriesTheFrameworkColumnContract(t *testing.T) {
+	plan := generate(t, thing("alpha", def.FieldDef{Name: "code", Type: def.FieldTypeData}))
+	var sql string
+	for _, f := range plan.Files {
+		if strings.HasSuffix(f.Name, "business_alpha") {
+			sql = f.SQL
+		}
+	}
+	if sql == "" {
+		t.Fatal("no file generated for business_alpha")
+	}
+	for _, want := range []string{
+		`"id" uuid NOT NULL DEFAULT gen_random_uuid()`,
+		`"tenant_id" uuid NOT NULL`,
+		`"created_at" timestamptz NOT NULL DEFAULT now()`,
+		`"updated_at" timestamptz NOT NULL DEFAULT now()`,
+		`"custom_fields" jsonb NOT NULL`,
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("generated DDL is missing the framework column %q:\n%s", want, sql)
+		}
+	}
+	// And no audit trigger: ADR-019 replaced the trigger path with the Go
+	// TransactionalWriter, but the old generator kept attaching one to a stub
+	// function whose body was a TODO.
+	if strings.Contains(sql, "awo_audit_log") {
+		t.Error("the audit-trigger stub was removed by ADR-019 and must not be emitted")
 	}
 }
 
-func TestGenerate_ScopeOrganizationTree_RLSPolicy(t *testing.T) {
-	schema := buildTestSchema(t, orgScopedEntity("approval", "platform", def.ScopeOrganizationTree))
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
+func TestGenerate_UnsupportedMetadataStopsGeneration(t *testing.T) {
+	d := thing("alpha", def.FieldDef{Name: "code", Type: def.FieldTypeData})
+	d.Scope = def.ScopeOrganization // no schema mapping exists for this scope
+	_, err := generator.Generate(compileDefs(t, d), generator.Options{})
+	if err == nil {
+		t.Fatal("metadata the generator cannot express must stop generation, not be silently omitted")
 	}
-	sql := findEntitySQL(plan, "platform_approval")
-	if !strings.Contains(sql, "org_tree_isolation") {
-		t.Error("ScopeOrganizationTree entity must have org tree isolation policy")
-	}
-	if !strings.Contains(sql, "current_org_path()") {
-		t.Error("ScopeOrganizationTree RLS policy must use current_org_path()")
+	if !strings.Contains(err.Error(), "organization") {
+		t.Errorf("the error must name what it could not express, got %v", err)
 	}
 }
 
-func TestGenerate_ScopeOrganizationTree_OrgIDIndex(t *testing.T) {
-	schema := buildTestSchema(t, orgScopedEntity("approval", "platform", def.ScopeOrganizationTree))
-	plan, _ := generator.Generate(schema, generator.Options{})
-	sql := findEntitySQL(plan, "platform_approval")
-	if !strings.Contains(sql, "tenant_id, org_id") {
-		t.Error("ScopeOrganizationTree entity must have composite (tenant_id, org_id) index")
+// testutil/db and the organisation security tests install these verbatim so
+// they exercise the production functions rather than a hand-maintained copy.
+func TestInfrastructureSQLHelpersAreStillExported(t *testing.T) {
+	for name, sql := range map[string]string{
+		"TenantContextSQL": generator.TenantContextSQL(),
+		"OrgContextSQL":    generator.OrgContextSQL(),
+		"OrgPathSQL":       generator.OrgPathSQL(),
+	} {
+		if strings.TrimSpace(sql) == "" {
+			t.Errorf("%s must still return the production SQL test fixtures install", name)
+		}
 	}
-}
-
-func TestGenerate_InfraFile_HasSetOrgContext(t *testing.T) {
-	schema := buildTestSchema(t, minimalEntity("widget", "test"))
-	plan, err := generator.Generate(schema, generator.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	infra := plan.Files[0]
-	if !strings.Contains(infra.SQL, "set_org_context") {
-		t.Error("infrastructure file should define set_org_context()")
-	}
-	if !strings.Contains(infra.SQL, "current_org_id") {
-		t.Error("infrastructure file should define current_org_id()")
-	}
-	if !strings.Contains(infra.SQL, "current_org_path") {
-		t.Error("infrastructure file should define current_org_path()")
+	if !strings.Contains(generator.TenantContextSQL(), "set_tenant_context") {
+		t.Error("TenantContextSQL must define the real tenant-context function")
 	}
 }

@@ -16,10 +16,25 @@ import (
 // ModuleDefinition is the platform_module entity.
 // One record per installed module in the entire platform (not per tenant).
 var ModuleDefinition = def.SystemDefinition{
-	Name:        "module",
-	Module:      "platform",
-	Label:       "Module",
-	LabelPlural: "Modules",
+
+	// ScopeSystem: this is a GLOBAL catalogue, not a tenant-scoped table —
+	// the applied migration gives it a globally unique key and no tenant_id
+	// column, with per-tenant state living in a separate table. Declaring
+	// ScopeTenant made every read fail with `column ... tenant_id does not
+	// exist`, because contrib/pgx builds its SELECT list from this flag.
+	Scope: def.ScopeSystem,
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	NoCustomFields: true,
+
+	// ExternalSchema: the table predates the generator contract and carries
+	// hand-written RLS; it is listed in the sprint report's exception
+	// register rather than generated. See MVP_SPRINT3_SCHEMA_REPORT.md.
+	ExternalSchema: true,
+	Name:           "module",
+	Module:         "platform",
+	Label:          "Module",
+	LabelPlural:    "Modules",
 
 	Fields: []def.FieldDef{
 		{
@@ -79,10 +94,17 @@ var ModuleDefinition = def.SystemDefinition{
 // TenantModuleDefinition is the platform_tenant_module entity.
 // One record per module per tenant. Tracks activation state.
 var TenantModuleDefinition = def.SystemDefinition{
-	Name:        "tenant_module",
-	Module:      "platform",
-	Label:       "Tenant Module",
-	LabelPlural: "Tenant Modules",
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	// Declaring the default (present) made every read of this entity fail
+	// with `column ... custom_fields does not exist` — contrib/pgx appends
+	// the column to its SELECT list from this flag. Proven by cmd/migrate's
+	// column-contract test.
+	NoCustomFields: true,
+	Name:           "tenant_module",
+	Module:         "platform",
+	Label:          "Tenant Module",
+	LabelPlural:    "Tenant Modules",
 
 	Fields: []def.FieldDef{
 		{
@@ -99,6 +121,11 @@ var TenantModuleDefinition = def.SystemDefinition{
 			Label:   "Status",
 			Options: []string{"installing", "active", "suspended", "uninstalling"},
 			Default: func() any { return "installing" },
+			MaxLen:  20,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'installing'",
 		},
 		{
 			Name:  "installed_at",
@@ -110,6 +137,16 @@ var TenantModuleDefinition = def.SystemDefinition{
 			Type:  def.FieldTypeJSON,
 			Label: "Module Config",
 		},
+	},
+
+	Indexes: []def.IndexDef{
+		{
+			Name:    "platform_tenant_module_unique",
+			Columns: []string{"tenant_id", "module_key"},
+			Unique:  true,
+			Comment: "a module is installed at most once per tenant",
+		},
+		{Name: "platform_tenant_module_status_idx", Columns: []string{"status"}},
 	},
 
 	Permissions: def.PermissionSet{

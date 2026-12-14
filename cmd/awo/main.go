@@ -105,12 +105,26 @@ Schema:
   schema graph                Print entity dependency graph in topological order
   schema inspect              Print a human-readable summary of the compiled schema
   schema fingerprint          Print the SHA-256 fingerprint of the compiled schema
+  schema sql [--output DIR]   Render the PostgreSQL DDL entity metadata describes
+                              (no database required; stdout unless --output)
+  schema diff [--db URL]      Compare entity metadata with a live database
+  schema check [--db URL] [--allow-additive] [--accept table.col,...]
+                              Same comparison as a pass/fail gate (exits 1 on drift).
+                              --accept lists differences already reviewed and left
+                              deliberately, so CI passes once they are accounted for.
 
 Migrations:
   migrate up [--db URL]       Apply all pending up migrations (default: $DATABASE_URL)
   migrate down [--db URL]     Roll back the last applied migration
   migrate version [--db URL] Print current database migration version
   migrate status [--db URL]  Print current version and whether the database is dirty
+  migrate generate --dir DIR --name NAME [--tables t1,t2] [--db URL]
+                              Write a reviewable migration from the difference between
+                              entity metadata and the database. Additive changes are
+                              emitted; changes that may fail on existing data are
+                              commented out; destructive changes are never generated.
+                              --tables narrows the file to one module's tables, since a
+                              migration's order comes from the module that owns it.
 
 Modules:
   module list                 Stub — module/ dependency-ordered registration is not yet

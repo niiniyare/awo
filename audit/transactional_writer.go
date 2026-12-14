@@ -171,8 +171,10 @@ func (w *TransactionalWriter) Write(ctx context.Context, record AuditRecord) err
 	}
 
 	// Step 1: Sanitize snapshots — sensitive fields must never reach the DB.
-	record.BeforeData = w.sanitizer.Strip(record.EntityName, record.BeforeData)
-	record.AfterData = w.sanitizer.Strip(record.EntityName, record.AfterData)
+	// record.SensitiveFields carries the compiled schema's own set; see
+	// AuditRecord.SensitiveFields for why it is not looked up here.
+	record.BeforeData = w.sanitizer.StripWith(record.EntityName, record.SensitiveFields, record.BeforeData)
+	record.AfterData = w.sanitizer.StripWith(record.EntityName, record.SensitiveFields, record.AfterData)
 
 	// Step 2: Compute changed fields from sanitized maps (Update only).
 	record.ChangedFields = ComputeChangedFields(record.BeforeData, record.AfterData)

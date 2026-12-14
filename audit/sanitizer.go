@@ -53,11 +53,26 @@ func (s *Sanitizer) WithOverrides(overrides map[string][]string) *Sanitizer {
 // entityName is the qualified entity name (e.g. "finance_invoice"). snapshot
 // may be nil (e.g. BeforeData on Create); Strip returns nil in that case.
 func (s *Sanitizer) Strip(entityName string, snapshot map[string]any) map[string]any {
+	return s.StripWith(entityName, nil, snapshot)
+}
+
+// StripWith is Strip with an additional, caller-supplied set of sensitive
+// field names merged in — see [AuditRecord.SensitiveFields] for why the
+// compiled schema's own set is passed rather than looked up.
+func (s *Sanitizer) StripWith(entityName string, declared []string, snapshot map[string]any) map[string]any {
 	if snapshot == nil {
 		return nil
 	}
 
 	sensitive := s.sensitiveFields(entityName)
+	if len(declared) > 0 {
+		if sensitive == nil {
+			sensitive = make(map[string]struct{}, len(declared))
+		}
+		for _, f := range declared {
+			sensitive[f] = struct{}{}
+		}
+	}
 	if len(sensitive) == 0 {
 		// No sensitive fields — return a shallow copy to protect the original.
 		out := make(map[string]any, len(snapshot))
@@ -114,6 +129,9 @@ func ComputeChangedFields(before, after map[string]any) []string {
 // sensitiveFields returns the union of all sensitive field names for the
 // entity: from its EntityDefinition, its EntityAuditConfig, and runtime DB
 // overrides.
+//
+// Returns a freshly allocated map (or nil when there is nothing), so
+// StripWith may add to it without affecting any other caller.
 func (s *Sanitizer) sensitiveFields(entityName string) map[string]struct{} {
 	var fields []string
 

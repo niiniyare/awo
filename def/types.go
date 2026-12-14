@@ -72,6 +72,33 @@ const (
 
 	// FieldTypeDynamicLink is a polymorphic reference using the link_type +
 	// link_name pattern. The referenced entity type is determined at runtime.
+	//
+	// # Not usable end to end — two contract gaps, stated plainly
+	//
+	// Nothing registered in this repository declares a dynamic_link field,
+	// and nothing can use one safely yet:
+	//
+	//  1. No permitted-target metadata. [FieldDef] carries a single
+	//     LinkTarget string, which a polymorphic reference by definition
+	//     cannot use. There is no way to declare the set of entities such a
+	//     field may point at, so there is nothing to validate a submitted
+	//     target against and nothing to build a picker from. The compiler
+	//     deliberately builds no CompiledLookup for this type.
+	//  2. No type column. generator.columnDef emits only the value column
+	//     (a bare uuid); the companion {name}_type column its own comment
+	//     refers to is never generated. So even the storage layer cannot say
+	//     which entity a stored id belongs to.
+	//
+	// Until both are closed, the SDUI generator renders a dynamic_link as
+	// non-input display text (fieldTypeToNodeKind → NodeStaticText) rather
+	// than an editable identifier box, which would accept any id for any
+	// entity with no server-side target check. That is a deliberate
+	// fail-safe, not an implementation.
+	//
+	// Closing it is a def + DDL contract change: a target-set field on
+	// FieldDef, a second generated column, compiler lookup support keyed on
+	// the stored type, and tenant-scoped target validation alongside the
+	// Link check in contrib/pgx/link_references.go.
 	FieldTypeDynamicLink FieldType = "dynamic_link"
 )
 

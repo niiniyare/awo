@@ -2,7 +2,10 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -370,6 +373,18 @@ func (p *Pipeline) RunAuditRecord(ctx context.Context, record *def.EntityRecord,
 		AfterData:     after,
 	}
 
+	// Hand the writer's sanitizer the compiled schema's Sensitive set. The
+	// sanitizer's own primary source is the process-global def registry,
+	// which a programmatically compiled schema need not appear in — see
+	// audit.AuditRecord.SensitiveFields.
+	if es, err := p.lookupSchema(record.EntityName); err == nil && len(es.SensitiveFields) > 0 {
+		rec.SensitiveFields = make([]string, 0, len(es.SensitiveFields))
+		for name := range es.SensitiveFields {
+			rec.SensitiveFields = append(rec.SensitiveFields, name)
+		}
+		sort.Strings(rec.SensitiveFields)
+	}
+
 	// Populate HTTP correlation fields from the audit.RequestContext injected
 	// by RequireAuth. Background operations (Temporal, cron) do not carry a
 	// RequestContext; those fields are left as zero values.
@@ -421,6 +436,21 @@ func (p *Pipeline) validateFields(ctx context.Context, record *def.EntityRecord,
 		}
 	}
 
+	// Declarative constraints the entity metadata already states: MaxLen,
+	// Select/MultiSelect option sets, and numeric Min/Max.
+	//
+	// These were previously enforced only by the generated DDL — a VARCHAR(n)
+	// width and a CHECK constraint. The database is the right backstop and
+	// stays in place, but it is the wrong primary gate for a request: an
+	// over-length value surfaced as SQLSTATE 22001 and came back as
+	// `{"code":"internal_error"}` (HTTP 500), and an out-of-range Select
+	// option as `constraint_violation: business_expense_category_check`
+	// (HTTP 400) — neither naming the field in a form a client can bind to.
+	// Checking here, from the same metadata the DDL was generated from, turns
+	// both into a 422 naming the field, on every write path (generated CRUD,
+	// actions, batch import), for every driver.
+	validateDeclaredConstraints(record, es, ve)
+
 	for fieldName, validators := range es.FieldValidators {
 		val := record.Get(fieldName)
 		for _, validator := range validators {
@@ -434,6 +464,126 @@ func (p *Pipeline) validateFields(ctx context.Context, record *def.EntityRecord,
 		return ve
 	}
 	return nil
+}
+
+// validateDeclaredConstraints checks every value present on record against
+// the declarative constraints its FieldDef states, appending to ve.
+//
+// Absent fields are skipped entirely: a PATCH that does not mention a field
+// must not be judged on it, and RequiredFields above already covers "must be
+// present". A nil value is likewise skipped — "may not be null" is Required's
+// job, not MaxLen's.
+func validateDeclaredConstraints(record *def.EntityRecord, es *compiler.EntitySchema, ve *ValidationError) {
+	for _, f := range es.Fields {
+		raw, present := record.Data[f.Name]
+		if !present || raw == nil {
+			continue
+		}
+
+		if f.MaxLen > 0 && isTextFieldType(f.Type) {
+			if s, ok := raw.(string); ok && len([]rune(s)) > f.MaxLen {
+				ve.AddField(f.Name, fmt.Sprintf(
+					"must be at most %d characters (got %d)", f.MaxLen, len([]rune(s))))
+				continue
+			}
+		}
+
+		switch f.Type {
+		case def.FieldTypeSelect:
+			if len(f.Options) == 0 {
+				continue
+			}
+			if s, ok := raw.(string); ok && !containsOption(f.Options, s) {
+				ve.AddField(f.Name, fmt.Sprintf(
+					"%q is not a valid option (expected one of: %s)", s, strings.Join(f.Options, ", ")))
+			}
+		case def.FieldTypeMultiSelect:
+			if len(f.Options) == 0 {
+				continue
+			}
+			for _, s := range asStringSlice(raw) {
+				if !containsOption(f.Options, s) {
+					ve.AddField(f.Name, fmt.Sprintf(
+						"%q is not a valid option (expected one of: %s)", s, strings.Join(f.Options, ", ")))
+					break
+				}
+			}
+		case def.FieldTypeInt, def.FieldTypeFloat, def.FieldTypeCurrency:
+			if f.Min == nil && f.Max == nil {
+				continue
+			}
+			n, ok := asFloat(raw)
+			if !ok {
+				continue
+			}
+			if f.Min != nil && n < *f.Min {
+				ve.AddField(f.Name, fmt.Sprintf("must be at least %v", *f.Min))
+			} else if f.Max != nil && n > *f.Max {
+				ve.AddField(f.Name, fmt.Sprintf("must be at most %v", *f.Max))
+			}
+		}
+	}
+}
+
+// isTextFieldType reports whether MaxLen is meaningful for t — the field
+// types whose generated column is a bounded VARCHAR.
+func isTextFieldType(t def.FieldType) bool {
+	switch t {
+	case def.FieldTypeData, def.FieldTypeSmallText, def.FieldTypeLongText,
+		def.FieldTypeNamingSeries:
+		return true
+	}
+	return false
+}
+
+func containsOption(options []string, v string) bool {
+	for _, o := range options {
+		if o == v {
+			return true
+		}
+	}
+	return false
+}
+
+// asStringSlice normalises a multi-select value to a string slice. JSON
+// decoding yields []any; a Go caller may pass []string directly.
+func asStringSlice(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, e := range t {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// asFloat normalises a numeric value for Min/Max comparison. encoding/json
+// decodes every number as float64; Go callers may pass native integer types.
+// A value of some other shape (a string, say) is left to the database's own
+// type check rather than silently coerced here.
+func asFloat(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		return t, true
+	case float32:
+		return float64(t), true
+	case int:
+		return float64(t), true
+	case int32:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil
+	}
+	return 0, false
 }
 
 func (p *Pipeline) applyNamingSeries(ctx context.Context, record *def.EntityRecord, es *compiler.EntitySchema) error {

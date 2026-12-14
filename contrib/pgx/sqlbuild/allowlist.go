@@ -67,6 +67,12 @@ func NewAllowlist(es *compiler.EntitySchema) *Allowlist {
 	for name := range es.FieldsByName {
 		allowed[name] = true
 	}
+	// A dynamic link's companion "<field>_type" column is a real column and a
+	// legitimate filter target ("show me everything attached to an invoice"),
+	// but it is not a declared field, so it would otherwise be refused.
+	for _, dl := range es.DynamicLookups {
+		allowed[dl.TypeColumn] = true
+	}
 	return &Allowlist{entityName: es.QualifiedName, allowed: allowed}
 }
 

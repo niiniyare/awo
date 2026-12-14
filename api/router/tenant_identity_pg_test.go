@@ -48,6 +48,7 @@ import (
 	"awo.so/awo/compiler"
 	contribpgx "awo.so/awo/contrib/pgx"
 	"awo.so/awo/def"
+	"awo.so/awo/driver"
 	platformtenant "awo.so/awo/platform/tenant"
 	"awo.so/awo/registry"
 	"awo.so/awo/runtime"
@@ -141,6 +142,7 @@ type identityHarness struct {
 	recordB  uuid.UUID
 	tokenA   string
 	tokenPA  string // platform-admin whose home tenant is A
+	tokenNP  string // authenticated in tenant A, holding NO permission on the entity
 	basePath string
 	table    string
 }
@@ -150,9 +152,34 @@ type identityHarness struct {
 type harnessOpt func(*harnessCfg)
 
 type harnessCfg struct {
-	audit bool
-	sdui  *sdui_engine.Engine
+	audit      bool
+	sdui       *sdui_engine.Engine
+	linkLabels bool
 }
+
+// auditQueryer returns the real audit read side when audit is installed, so
+// GET /:id/history reflects what the writer actually wrote. Without it the
+// router substitutes audit.NoopQueryer and every history response is an
+// empty array regardless of the audit trail.
+func (c harnessCfg) auditQueryer(pool *pgxpool.Pool) audit.Queryer {
+	if !c.audit {
+		return nil
+	}
+	return audit.NewPoolQueryer(pool)
+}
+
+// linkResolver returns the production link-label resolver when the suite asks
+// for it, so "<field>_label" carries the linked record's real display value
+// instead of the raw-id fallback.
+func (c harnessCfg) linkResolver(pool *pgxpool.Pool) driver.LinkLabelResolver {
+	if !c.linkLabels {
+		return nil
+	}
+	return contribpgx.NewLinkResolver(pool)
+}
+
+// withLinkLabels wires the real contrib/pgx link-label resolver.
+func withLinkLabels() harnessOpt { return func(c *harnessCfg) { c.linkLabels = true } }
 
 // withAudit installs the real platform_audit_log table and a real
 // audit.TransactionalWriter, so mutations produce genuine audit records.
@@ -253,12 +280,19 @@ func setupIdentityHarnessFor(
 	userA := uuid.New()
 	tokenA := "tok-tenant-a-" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	tokenPA := "tok-platform-admin-" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	tokenNP := "tok-no-perm-" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	sessions := &stubSessions{byToken: map[string]*auth.Session{
 		// Belongs to tenant A only.
 		tokenA: session(tokenA, tenantA, userA, role),
 		// Platform admin whose home tenant is also A — platform-admin must
 		// not be a tenant-identity escape hatch.
 		tokenPA: session(tokenPA, tenantA, uuid.New(), "role:platform-admin"),
+		// A genuinely authenticated member of the SAME tenant holding a role
+		// with no grant on this entity. Authentication and tenant identity
+		// both succeed for this viewer, so anything it is refused is refused
+		// by authorization alone — which is the only way to test RBAC without
+		// accidentally testing the tenant boundary a second time.
+		tokenNP: session(tokenNP, tenantA, uuid.New(), "role:tenant.guest"),
 	}}
 
 	tenantSchema := schema.ByName["platform_tenant"]
@@ -286,7 +320,8 @@ func setupIdentityHarnessFor(
 		Tenants:      contribpgx.NewRepository(pool, tenantSchema),
 		Authz:        evaluator,
 		AuditWriter:  auditWriter,
-		LinkResolver: nil,
+		AuditQueryer: cfg.auditQueryer(pool),
+		LinkResolver: cfg.linkResolver(pool),
 		SDUIEngine:   cfg.sdui,
 	}))
 
@@ -299,7 +334,7 @@ func setupIdentityHarnessFor(
 		app: app, pool: pool,
 		tenantA: tenantA, tenantB: tenantB,
 		recordA: recordA, recordB: recordB,
-		tokenA: tokenA, tokenPA: tokenPA,
+		tokenA: tokenA, tokenPA: tokenPA, tokenNP: tokenNP,
 		basePath: "/api/v1/" + es.Module + "/" + es.APIResource,
 		table:    es.TableName,
 	}

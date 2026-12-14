@@ -224,6 +224,26 @@ func validateDefinition(d def.EntityDefinition, byQName map[string]def.EntityDef
 		}
 		fieldNames[f.Name] = true
 
+		// A field may not take the name of a framework-managed column.
+		//
+		// The framework emits id, tenant_id, created_at, updated_at and
+		// custom_fields itself; a field of the same name lands in the
+		// generated column list twice. contrib/pgx then builds an INSERT
+		// naming the column twice and PostgreSQL rejects the whole statement
+		// ("column \"tenant_id\" specified more than once"), so the entity can
+		// never be created through its own API — which is exactly what was
+		// live for platform_org_assignment and platform_notification until
+		// Sprint 3's schema parity work surfaced it. A redundant declaration
+		// is never what the author wanted, so it is an error rather than a
+		// silently-deduplicated warning.
+		if reservedColumns[f.Name] {
+			errs = append(errs, fmt.Sprintf(
+				"entity %q: field %q collides with a framework-managed column; "+
+					"remove the field (the framework provides it for every entity)",
+				qname, f.Name,
+			))
+		}
+
 		// Link target must be a registered QualifiedName.
 		if f.Type == def.FieldTypeLink || f.Type == def.FieldTypeLinkList {
 			if f.LinkTarget == "" {
@@ -236,6 +256,57 @@ func validateDefinition(d def.EntityDefinition, byQName map[string]def.EntityDef
 					qname, f.Name, f.LinkTarget,
 				))
 			}
+		}
+
+		// DynamicLink requires a declared set of permitted targets, each of
+		// them registered.
+		//
+		// A polymorphic reference whose target set is unknown cannot be
+		// validated against anything: the runtime would have to trust a
+		// client-supplied entity name, and a stored id would not reliably
+		// identify what it points at. An unvalidatable reference is worse
+		// than an absent feature, so this is an error rather than a warning.
+		if f.Type == def.FieldTypeDynamicLink {
+			if len(f.LinkTargets) == 0 {
+				errs = append(errs, fmt.Sprintf(
+					"entity %q: field %q (DynamicLink) declares no LinkTargets; "+
+						"a polymorphic reference must name the entities it may point at",
+					qname, f.Name,
+				))
+			}
+			seenTarget := make(map[string]bool, len(f.LinkTargets))
+			for _, target := range f.LinkTargets {
+				if seenTarget[target] {
+					errs = append(errs, fmt.Sprintf(
+						"entity %q: field %q lists LinkTarget %q twice", qname, f.Name, target,
+					))
+					continue
+				}
+				seenTarget[target] = true
+				if byQName[target] == nil {
+					errs = append(errs, fmt.Sprintf(
+						"entity %q: field %q LinkTargets includes %q, which is not registered",
+						qname, f.Name, target,
+					))
+				}
+			}
+			// The companion type column must not collide with another field.
+			typeCol := f.Name + "_type"
+			if fieldNames[typeCol] {
+				errs = append(errs, fmt.Sprintf(
+					"entity %q: field %q (DynamicLink) needs the column %q, which another "+
+						"field already declares", qname, f.Name, typeCol,
+				))
+			}
+		}
+
+		// LinkTargets is meaningless on any other field type; silently
+		// ignoring it would let an author believe a restriction applies.
+		if f.Type != def.FieldTypeDynamicLink && len(f.LinkTargets) > 0 {
+			errs = append(errs, fmt.Sprintf(
+				"entity %q: field %q sets LinkTargets but is not a DynamicLink "+
+					"(use LinkTarget for a single-target Link)", qname, f.Name,
+			))
 		}
 
 		// NamingSeries requires a Series pattern.
@@ -313,4 +384,19 @@ func validateDefinition(d def.EntityDefinition, byQName map[string]def.EntityDef
 	}
 
 	return errs
+}
+
+// reservedColumns are the column names the framework emits for every entity.
+// An EntityDefinition field may not use one — see the check in validateEntity.
+//
+// Deliberately NOT including deleted_at: no part of the framework emits it
+// today (the previous generator did, nothing read it, and no applied
+// migration has it), so reserving the name would forbid an entity from
+// declaring its own soft-delete column while nothing provides one.
+var reservedColumns = map[string]bool{
+	"id":            true,
+	"tenant_id":     true,
+	"created_at":    true,
+	"updated_at":    true,
+	"custom_fields": true,
 }

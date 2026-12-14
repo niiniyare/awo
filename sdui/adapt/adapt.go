@@ -272,11 +272,32 @@ func convertField(f def.FieldDef, es *compiler.EntitySchema) generator.FieldDef 
 	}
 
 	// Link / LinkList: wire DataSource from compiled lookup.
+	//
+	// SearchParam is what makes the picker actually search. It is empty when
+	// the target entity declares no searchable text field, and the renderer
+	// then omits the remote-search API entirely rather than pointing it at a
+	// `?q=` the target's list route answers with a 400.
+	// DynamicLink: carry the permitted target set, each with its own route, so
+	// the renderer can emit a dependent picker instead of a dead text box.
+	if dl, ok := es.DynamicLookups[f.Name]; ok {
+		gf.TypeFieldName = dl.TypeColumn
+		for _, t := range dl.Targets {
+			gf.DynamicTargets = append(gf.DynamicTargets, widget.DynamicTarget{
+				Name:        t.QualifiedName,
+				Label:       t.Label,
+				ListURL:     t.RoutePrefix,
+				LabelField:  t.DisplayField,
+				SearchParam: t.SearchParam,
+			})
+		}
+	}
+
 	if lookup, ok := es.FieldLookups[f.Name]; ok {
 		gf.DataSource = &widget.DataSource{
-			URL:        lookup.SearchURL,
-			ValueField: lookup.ValueField,
-			LabelField: lookup.LabelField,
+			URL:         lookup.SearchURL,
+			ValueField:  lookup.ValueField,
+			LabelField:  lookup.LabelField,
+			SearchParam: lookup.SearchParam,
 		}
 		gf.LinkedEntity = lookup.TargetQualifiedName
 	}

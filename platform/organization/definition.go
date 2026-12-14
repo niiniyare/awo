@@ -52,13 +52,14 @@ var Definition = def.SystemDefinition{
 		},
 		{
 			// code is immutable: used in workflow IDs, Redis keys, audit records.
-			Name:      "code",
-			Type:      def.FieldTypeData,
-			Label:     "Code",
-			Required:  true,
-			Unique:    true,
-			Immutable: true,
-			MaxLen:    50,
+			Name:       "code",
+			Type:       def.FieldTypeData,
+			Label:      "Code",
+			Required:   true,
+			Unique:     true,
+			Immutable:  true,
+			MaxLen:     50,
+			UniqueName: "platform_organization_code_tenant_unique",
 		},
 		{
 			// parent_id is nil for root nodes (top-level org in a tenant).
@@ -89,6 +90,10 @@ var Definition = def.SystemDefinition{
 			Default:   func() any { return "/" },
 			Immutable: false, // updated by Move — cannot be set by API callers
 			MaxLen:    4096,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'/'",
 		},
 		{
 			// depth is 0 for root nodes, n for depth-n nodes.
@@ -97,17 +102,51 @@ var Definition = def.SystemDefinition{
 			Type:    def.FieldTypeInt,
 			Label:   "Depth",
 			Default: func() any { return 0 },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "0",
+			// Min is what the applied platform_organization_depth_nonneg CHECK
+			// already enforces; declaring it moves the constraint into metadata
+			// without changing the database.
+			Min:       func() *float64 { v := 0.0; return &v }(),
+			CheckName: "platform_organization_depth_nonneg",
 		},
 		{
 			Name:    "active",
 			Type:    def.FieldTypeBool,
 			Label:   "Active",
 			Default: func() any { return true },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "true",
 		},
 		{
 			Name:  "description",
 			Type:  def.FieldTypeSmallText,
 			Label: "Description",
+		},
+	},
+
+	Indexes: []def.IndexDef{
+		{Name: "idx_platform_organization_tenant_code", Columns: []string{"tenant_id", "code"}},
+		{Name: "idx_platform_organization_tenant_active", Columns: []string{"tenant_id", "active"}},
+		{
+			Name:    "idx_platform_organization_parent",
+			Columns: []string{"parent_id"},
+			Where:   "parent_id IS NOT NULL",
+		},
+		{
+			Name:    "idx_platform_organization_path",
+			Columns: []string{"path text_pattern_ops"},
+			Comment: "prefix matching for the materialized-path subtree query (ADR-012)",
+		},
+		{
+			Name:    "idx_platform_organization_custom_fields",
+			Columns: []string{"custom_fields"},
+			Method:  "gin",
+			Comment: "containment queries over tenant-defined custom fields",
 		},
 	},
 
@@ -140,21 +179,29 @@ var Definition = def.SystemDefinition{
 // Common registrations: company, holding, subsidiary, division, department,
 // region, territory, branch, team, store, warehouse, cost_centre.
 var OrgTypeDefinition = def.SystemDefinition{
-	Name:        "org_type",
-	Module:      "platform",
-	Label:       "Organization Type",
-	LabelPlural: "Organization Types",
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	// Declaring the default (present) made every read of this entity fail
+	// with `column ... custom_fields does not exist` — contrib/pgx appends
+	// the column to its SELECT list from this flag. Proven by cmd/migrate's
+	// column-contract test.
+	NoCustomFields: true,
+	Name:           "org_type",
+	Module:         "platform",
+	Label:          "Organization Type",
+	LabelPlural:    "Organization Types",
 
 	Fields: []def.FieldDef{
 		{
 			// name is the machine-readable identifier stored in platform_organization.type.
-			Name:      "name",
-			Type:      def.FieldTypeData,
-			Label:     "Name",
-			Required:  true,
-			Unique:    true,
-			Immutable: true, // referenced in org records; rename = data migration
-			MaxLen:    50,
+			Name:       "name",
+			Type:       def.FieldTypeData,
+			Label:      "Name",
+			Required:   true,
+			Unique:     true,
+			Immutable:  true, // referenced in org records; rename = data migration
+			MaxLen:     50,
+			UniqueName: "platform_org_type_name_tenant_unique",
 		},
 		{
 			Name:     "label",
@@ -173,13 +220,25 @@ var OrgTypeDefinition = def.SystemDefinition{
 			Type:    def.FieldTypeInt,
 			Label:   "Sort Order",
 			Default: func() any { return 0 },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "0",
 		},
 		{
 			Name:    "active",
 			Type:    def.FieldTypeBool,
 			Label:   "Active",
 			Default: func() any { return true },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "true",
 		},
+	},
+
+	Indexes: []def.IndexDef{
+		{Name: "idx_platform_org_type_tenant", Columns: []string{"tenant_id", "active", "sort_order"}},
 	},
 
 	Permissions: def.PermissionSet{
@@ -205,20 +264,26 @@ var OrgTypeDefinition = def.SystemDefinition{
 //   - Org role (platform_org_assignment.role): position within an org node
 //     (e.g. manager, member, viewer, auditor)
 var OrgAssignmentDefinition = def.SystemDefinition{
-	Name:        "org_assignment",
-	Module:      "platform",
-	Label:       "Organization Assignment",
-	LabelPlural: "Organization Assignments",
 
+	// NoCustomFields: the applied table has no custom_fields column.
+	// Declaring the default (present) made every read of this entity fail
+	// with `column ... custom_fields does not exist` — contrib/pgx appends
+	// the column to its SELECT list from this flag. Proven by cmd/migrate's
+	// column-contract test.
+	NoCustomFields: true,
+	Name:           "org_assignment",
+	Module:         "platform",
+	Label:          "Organization Assignment",
+	LabelPlural:    "Organization Assignments",
+
+	// tenant_id is NOT declared as a field. The framework emits it for every
+	// tenant-scoped entity, and declaring it again put it in the generated
+	// column list twice: every INSERT through the generic repository failed
+	// with `column "tenant_id" specified more than once`, so this entity
+	// could never be created through its own API. registry.BuildFrom now
+	// rejects a field that collides with a framework-managed column, so the
+	// mistake cannot be made again silently.
 	Fields: []def.FieldDef{
-		{
-			Name:       "tenant_id",
-			Type:       def.FieldTypeLink,
-			Label:      "Tenant",
-			LinkTarget: "platform_tenant",
-			Required:   true,
-			Immutable:  true,
-		},
 		{
 			Name:       "user_id",
 			Type:       def.FieldTypeLink,
@@ -243,6 +308,10 @@ var OrgAssignmentDefinition = def.SystemDefinition{
 			Label:   "Role",
 			MaxLen:  50,
 			Default: func() any { return "member" },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'member'",
 		},
 		{
 			// is_primary marks the user's home organization.
@@ -251,6 +320,29 @@ var OrgAssignmentDefinition = def.SystemDefinition{
 			Type:    def.FieldTypeBool,
 			Label:   "Primary",
 			Default: func() any { return false },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "false",
+		},
+	},
+
+	Indexes: []def.IndexDef{
+		{
+			Name:    "platform_org_assignment_unique",
+			Columns: []string{"tenant_id", "user_id", "organization_id"},
+			Unique:  true,
+			Comment: "a user is assigned to each organization at most once",
+		},
+		{Name: "idx_platform_org_assignment_user", Columns: []string{"tenant_id", "user_id"}},
+		{Name: "idx_platform_org_assignment_org", Columns: []string{"tenant_id", "organization_id"}},
+		{
+			Name:    "idx_platform_org_assignment_primary",
+			Columns: []string{"tenant_id", "user_id"},
+			Unique:  true,
+			Where:   "is_primary = true",
+			Comment: "at most one primary assignment per user — a partial unique " +
+				"index, which no table constraint can express",
 		},
 	},
 

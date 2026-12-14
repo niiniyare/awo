@@ -200,11 +200,9 @@ func BuildTable(es *compiler.EntitySchema, opts Options) (*Table, error) {
 	// (tenant_id, status) index serves a tenant_id-only lookup through its
 	// leftmost prefix, so emitting a second single-column index would be
 	// redundant storage and write cost for no query it can answer better.
-	if tenantScoped && !leadsDeclaredIndex(es, ColTenantID) {
-		t.Indexes = append(t.Indexes, Index{
-			Name:    constraintName("idx", es.QualifiedName, ColTenantID),
-			Columns: []string{ColTenantID},
-		})
+	derivedTenantIdx := constraintName("idx", es.QualifiedName, ColTenantID)
+	if tenantScoped && !leadsDeclaredIndex(es, ColTenantID) && !declaresIndexNamed(es, derivedTenantIdx) {
+		t.Indexes = append(t.Indexes, Index{Name: derivedTenantIdx, Columns: []string{ColTenantID}})
 	}
 
 	// ── Row-level security ───────────────────────────────────────────────────
@@ -220,8 +218,51 @@ func BuildTable(es *compiler.EntitySchema, opts Options) (*Table, error) {
 		}
 	}
 
+	dedupeDerivedIndexes(t, es)
 	normalizeTable(t)
 	return t, nil
+}
+
+// dedupeDerivedIndexes drops a generator-derived index whose name collides
+// with one the entity declared.
+//
+// The collision is not hypothetical: the derived FK index for iam_login_audit's
+// user_id is named "idx_iam_login_audit_user_id" by convention, and the applied
+// schema has an index of exactly that name over (tenant_id, user_id) with a
+// partial predicate. Declaring the real one left both in the desired schema,
+// and the differ then reported the same index as mismatched twice. The
+// declared one is authoritative: it describes a real object, name included.
+func dedupeDerivedIndexes(t *Table, es *compiler.EntitySchema) {
+	declared := make(map[string]bool, len(es.Indexes))
+	for _, idx := range es.Indexes {
+		declared[idx.Name] = true
+	}
+	if len(declared) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(t.Indexes))
+	out := t.Indexes[:0]
+	for _, idx := range t.Indexes {
+		if seen[idx.Name] {
+			continue
+		}
+		seen[idx.Name] = true
+		out = append(out, idx)
+	}
+	t.Indexes = out
+
+	// Same for unique constraints: a declared composite unique and a
+	// field-derived one can share a name when UniqueName points at it.
+	useen := make(map[string]bool, len(t.Uniques))
+	uout := t.Uniques[:0]
+	for _, u := range t.Uniques {
+		if useen[u.Name] {
+			continue
+		}
+		useen[u.Name] = true
+		uout = append(uout, u)
+	}
+	t.Uniques = uout
 }
 
 // scopeIsTenantScoped reports whether the entity carries a tenant_id column
@@ -340,11 +381,9 @@ func appendField(t *Table, es *compiler.EntitySchema, f def.FieldDef, tenantScop
 		// Skipped when a declared index already leads with the column: its
 		// leftmost prefix serves the same lookups, and a second
 		// single-column index would be redundant write cost.
-		if !leadsDeclaredIndex(es, f.Name) {
-			t.Indexes = append(t.Indexes, Index{
-				Name:    constraintName("idx", es.QualifiedName, f.Name),
-				Columns: []string{f.Name},
-			})
+		derived := constraintName("idx", es.QualifiedName, f.Name)
+		if !indexAlreadyServes(es, f.Name, tenantScoped) && !declaresIndexNamed(es, derived) {
+			t.Indexes = append(t.Indexes, Index{Name: derived, Columns: []string{f.Name}})
 		}
 
 	case def.FieldTypeDynamicLink:
@@ -454,9 +493,14 @@ func appendDeclaredIndexes(t *Table, es *compiler.EntitySchema) error {
 				Reason: fmt.Sprintf("index %q names no columns", idx.Name)}
 		}
 		for _, c := range idx.Columns {
-			if _, ok := t.Column(c); !ok {
+			// An index key may be an expression rather than a bare column:
+			// "path text_pattern_ops" names an operator class, "created_at
+			// DESC" a sort direction. Validate the leading identifier, which
+			// is the part that must name a real column either way.
+			if _, ok := t.Column(indexKeyColumn(c)); !ok {
 				return &UnsupportedError{Entity: es.QualifiedName,
-					Reason: fmt.Sprintf("index %q references column %q, which this entity does not have", idx.Name, c),
+					Reason: fmt.Sprintf("index %q references column %q, which this entity does not have",
+						idx.Name, indexKeyColumn(c)),
 				}
 			}
 		}
@@ -626,11 +670,66 @@ func formatBound(v float64) string {
 // A B-tree index on (a, b) answers every lookup an index on (a) alone would,
 // through its leftmost prefix. So when metadata already declares such an
 // index, the generator's own derived single-column index for that column is
-// pure redundancy: more storage, slower writes, no query served better. Only
-// the FIRST column counts — an index on (a, b) does nothing for a lookup on b.
+// pure redundancy: more storage, slower writes, no query served better.
 func leadsDeclaredIndex(es *compiler.EntitySchema, col string) bool {
 	for _, idx := range es.Indexes {
-		if len(idx.Columns) > 0 && idx.Columns[0] == col {
+		if len(idx.Columns) > 0 && indexKeyColumn(idx.Columns[0]) == col {
+			return true
+		}
+	}
+	return false
+}
+
+// indexAlreadyServes reports whether a declared index already covers lookups
+// on col, making the generator's derived single-column index redundant.
+//
+// Leading on col is the obvious case. The second case is specific to a
+// tenant-scoped table: row-level security appends
+// `tenant_id = current_tenant_id()` to every query against it, so an index on
+// (tenant_id, col) is matched by every lookup on col that can ever run, and a
+// standalone (col) index adds write cost for queries that do not exist. That
+// is why the applied schema indexes its foreign keys as (tenant_id, fk)
+// throughout — platform_org_assignment's (tenant_id, user_id) and
+// (tenant_id, organization_id) are exactly this, and treating them as not
+// covering user_id and organization_id would have the generator propose two
+// indexes the table does not need.
+//
+// Partial indexes do not count: a predicate means the index covers only some
+// rows, so it cannot stand in for an unconditional one.
+func indexAlreadyServes(es *compiler.EntitySchema, col string, tenantScoped bool) bool {
+	if leadsDeclaredIndex(es, col) {
+		return true
+	}
+	if !tenantScoped {
+		return false
+	}
+	for _, idx := range es.Indexes {
+		if idx.Where != "" || len(idx.Columns) < 2 {
+			continue
+		}
+		if indexKeyColumn(idx.Columns[0]) == ColTenantID && indexKeyColumn(idx.Columns[1]) == col {
+			return true
+		}
+	}
+	return false
+}
+
+// indexKeyColumn extracts the column name from an index key, which may carry
+// an operator class ("path text_pattern_ops") or a sort direction
+// ("created_at DESC") after it.
+func indexKeyColumn(key string) string {
+	k := strings.TrimSpace(key)
+	k = strings.Trim(k, `"`)
+	if i := strings.IndexAny(k, ` "(`); i > 0 {
+		k = k[:i]
+	}
+	return strings.Trim(k, `"`)
+}
+
+// declaresIndexNamed reports whether the entity declares an index by this name.
+func declaresIndexNamed(es *compiler.EntitySchema, name string) bool {
+	for _, idx := range es.Indexes {
+		if idx.Name == name {
 			return true
 		}
 	}
@@ -645,7 +744,7 @@ func declaresTrigramIndex(es *compiler.EntitySchema, col string) bool {
 		if !strings.EqualFold(idx.Method, "gin") || len(idx.Columns) == 0 {
 			continue
 		}
-		if strings.Contains(idx.Columns[0], col) {
+		if indexKeyColumn(idx.Columns[0]) == col {
 			return true
 		}
 	}

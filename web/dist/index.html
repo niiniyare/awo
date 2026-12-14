@@ -740,7 +740,18 @@
     // own itemsKey:"items" configuration).
     function adaptResponse(body) {
       if (body && Array.isArray(body.data)) {
-        return { data: { items: body.data, total: (body.meta && body.meta.total) || body.data.length } };
+        // "items" is what the crud table reads (its itemsKey); "options" is
+        // what an option source reads — and a generated Link/LinkList picker
+        // points its source at the very same list endpoint. Emitting both
+        // from one envelope means the picker renders its choices instead of
+        // showing an empty dropdown, without a second response shape.
+        return {
+          data: {
+            items: body.data,
+            options: body.data,
+            total: (body.meta && body.meta.total) || body.data.length
+          }
+        };
       }
       return { data: body };
     }

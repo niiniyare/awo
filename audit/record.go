@@ -100,6 +100,25 @@ type AuditRecord struct {
 	AfterData     map[string]any // nil on Delete; nil for AUTH/ACCESS events
 	ChangedFields []string       // populated on Update only; computed from stripped maps
 
+	// SensitiveFields names the fields the COMPILED schema marks Sensitive
+	// for this entity. The runtime pipeline populates it from
+	// compiler.EntitySchema.SensitiveFields, which is the same source the API
+	// response path strips from — so audit redaction and response redaction
+	// cannot disagree about which fields are sensitive.
+	//
+	// It exists because the Sanitizer's own first source is def.Lookup, the
+	// process-global definition registry populated by def.Register. Any
+	// schema compiled from an explicit definition list — registry.BuildFrom
+	// without a matching def.Register, which is every entity assembled
+	// programmatically rather than through a module init() — is absent from
+	// that registry, and its Sensitive values were written to the audit log
+	// in the clear. The compiled schema is always present.
+	//
+	// Empty is not a claim that the entity has no sensitive fields: callers
+	// that do not set it (an AUTH/ACCESS event with no entity schema behind
+	// it) simply fall through to the Sanitizer's other three sources.
+	SensitiveFields []string
+
 	// Classification
 	EventCategory   EventCategory
 	Severity        Severity

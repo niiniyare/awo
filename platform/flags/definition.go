@@ -20,10 +20,25 @@ import (
 
 // FlagDefinition is the platform_feature_flag entity.
 var FlagDefinition = def.SystemDefinition{
-	Name:        "feature_flag",
-	Module:      "platform",
-	Label:       "Feature Flag",
-	LabelPlural: "Feature Flags",
+
+	// ScopeSystem: this is a GLOBAL catalogue, not a tenant-scoped table —
+	// the applied migration gives it a globally unique key and no tenant_id
+	// column, with per-tenant state living in a separate table. Declaring
+	// ScopeTenant made every read fail with `column ... tenant_id does not
+	// exist`, because contrib/pgx builds its SELECT list from this flag.
+	Scope: def.ScopeSystem,
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	NoCustomFields: true,
+
+	// ExternalSchema: the table predates the generator contract and carries
+	// hand-written RLS; it is listed in the sprint report's exception
+	// register rather than generated. See MVP_SPRINT3_SCHEMA_REPORT.md.
+	ExternalSchema: true,
+	Name:           "feature_flag",
+	Module:         "platform",
+	Label:          "Feature Flag",
+	LabelPlural:    "Feature Flags",
 
 	Fields: []def.FieldDef{
 		{
@@ -81,10 +96,17 @@ var FlagDefinition = def.SystemDefinition{
 // TenantOverrideDefinition is the platform_flag_tenant_override entity.
 // Stores per-tenant flag overrides. Absence means use the system default.
 var TenantOverrideDefinition = def.SystemDefinition{
-	Name:        "flag_tenant_override",
-	Module:      "platform",
-	Label:       "Tenant Flag Override",
-	LabelPlural: "Tenant Flag Overrides",
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	// Declaring the default (present) made every read of this entity fail
+	// with `column ... custom_fields does not exist` — contrib/pgx appends
+	// the column to its SELECT list from this flag. Proven by cmd/migrate's
+	// column-contract test.
+	NoCustomFields: true,
+	Name:           "flag_tenant_override",
+	Module:         "platform",
+	Label:          "Tenant Flag Override",
+	LabelPlural:    "Tenant Flag Overrides",
 
 	Fields: []def.FieldDef{
 		{
@@ -101,6 +123,17 @@ var TenantOverrideDefinition = def.SystemDefinition{
 			Label:    "Enabled",
 			Required: true,
 		},
+	},
+
+	Indexes: []def.IndexDef{
+		{
+			Name:    "platform_flag_tenant_override_uniq",
+			Columns: []string{"tenant_id", "flag_id"},
+			Unique:  true,
+			Comment: "one override per flag per tenant",
+		},
+		{Name: "platform_flag_override_tenant_idx", Columns: []string{"tenant_id"}},
+		{Name: "platform_flag_override_flag_idx", Columns: []string{"flag_id"}},
 	},
 
 	Permissions: def.PermissionSet{

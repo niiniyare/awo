@@ -32,11 +32,29 @@ import (
 type Repository struct {
 	pool   *pgxpool.Pool
 	schema *compiler.EntitySchema
+
+	// allow is the read-side column allowlist every WHERE clause this
+	// repository builds is checked against. Built once at construction: it is
+	// derived purely from the compiled schema, so it never changes, and
+	// rebuilding it per query would allocate a map on every list request.
+	//
+	// It is the structural half of the guarantee that a client-supplied
+	// filter can only ever name a real column of this entity. The HTTP layer
+	// checks the same thing first so the client gets a 400 naming the field
+	// (api/handler/list_query.go); this one cannot be bypassed by any caller,
+	// including action handlers and any future transport.
+	allow *sqlbuild.Allowlist
+
+	// linkTargets caches the Link/LinkList field → target table mapping used
+	// by the tenant-scoped reference check on write. Derived from the
+	// compiled schema, so it is computed at most once per repository.
+	// See link_references.go.
+	linkTargets []linkFieldTarget
 }
 
 // NewRepository creates a Repository for the given entity schema.
 func NewRepository(pool *pgxpool.Pool, schema *compiler.EntitySchema) *Repository {
-	return &Repository{pool: pool, schema: schema}
+	return &Repository{pool: pool, schema: schema, allow: sqlbuild.NewAllowlist(schema)}
 }
 
 // Ensure compile-time interface satisfaction.
@@ -93,7 +111,7 @@ func (r *Repository) Query(ctx context.Context, f *filter.Filter, opts ...driver
 	err := r.withReadTx(ctx, func(txCtx context.Context) error {
 		conn := connFromContext(txCtx, r.pool)
 
-		where, err := sqlbuild.Build(f, 0)
+		where, err := sqlbuild.BuildWithAllowlist(f, 0, r.allow)
 		if err != nil {
 			return fmt.Errorf("%s.Query: build filter: %w", r.schema.TableName, err)
 		}
@@ -113,7 +131,7 @@ func (r *Repository) Query(ctx context.Context, f *filter.Filter, opts ...driver
 			// use. It is not enough to quote it: unlike quoteIdent (used for
 			// every WHERE-clause field), a naively interpolated identifier
 			// lets a value containing `"` break out of the quotes entirely.
-			if err := sqlbuild.NewAllowlist(r.schema).Check(qo.SortField); err != nil {
+			if err := r.allow.Check(qo.SortField); err != nil {
 				return fmt.Errorf("%s.Query: sort field: %w", r.schema.TableName, err)
 			}
 			dir := "DESC"
@@ -176,7 +194,7 @@ func (r *Repository) Exists(ctx context.Context, f *filter.Filter) (bool, error)
 	var exists bool
 	err := r.withReadTx(ctx, func(txCtx context.Context) error {
 		conn := connFromContext(txCtx, r.pool)
-		where, err := sqlbuild.Build(f, 0)
+		where, err := sqlbuild.BuildWithAllowlist(f, 0, r.allow)
 		if err != nil {
 			return fmt.Errorf("%s.Exists: %w", r.schema.TableName, err)
 		}
@@ -208,7 +226,7 @@ func (r *Repository) Count(ctx context.Context, f *filter.Filter) (int64, error)
 // this with a ctx that hasn't already gone through withReadTx/WithTx.
 func (r *Repository) countLocked(ctx context.Context, f *filter.Filter) (int64, error) {
 	conn := connFromContext(ctx, r.pool)
-	where, err := sqlbuild.Build(f, 0)
+	where, err := sqlbuild.BuildWithAllowlist(f, 0, r.allow)
 	if err != nil {
 		return 0, fmt.Errorf("%s.Count: %w", r.schema.TableName, err)
 	}
@@ -226,12 +244,12 @@ func (r *Repository) Aggregate(ctx context.Context, f *filter.Filter, spec drive
 	var result driver.AggregateResult
 	err := r.withReadTx(ctx, func(txCtx context.Context) error {
 		conn := connFromContext(txCtx, r.pool)
-		where, err := sqlbuild.Build(f, 0)
+		where, err := sqlbuild.BuildWithAllowlist(f, 0, r.allow)
 		if err != nil {
 			return fmt.Errorf("%s.Aggregate: %w", r.schema.TableName, err)
 		}
 
-		al := sqlbuild.NewAllowlist(r.schema)
+		al := r.allow
 		exprs := make([]string, len(spec.Functions))
 		for i, fn := range spec.Functions {
 			if !isValidAggregateFn(fn.Fn) {
@@ -318,6 +336,17 @@ func (r *Repository) Create(ctx context.Context, input driver.CreateInput) (*def
 	id := uuid.New() // TODO: switch to UUIDv7 when available
 	now := time.Now().UTC()
 
+	// Every Link/LinkList value must name a row this tenant can see. Checked
+	// on the same connection the INSERT will use, so the visibility test is
+	// the request's own RLS scope — the foreign key cannot do this, because
+	// PostgreSQL evaluates FK checks with RLS bypassed. See link_references.go.
+	if err := r.checkLinkReferences(ctx, input.Data); err != nil {
+		return nil, err
+	}
+	if err := r.checkDynamicLinkReferences(ctx, input.Data); err != nil {
+		return nil, err
+	}
+
 	if r.schema.IsSystem {
 		return r.createSystem(ctx, conn.db(), id, tc.TenantID, input, now)
 	}
@@ -398,6 +427,14 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, input driver.Upda
 	conn := connFromContext(ctx, r.pool)
 	now := time.Now().UTC()
 
+	// Same tenant-scoped reference checks as Create — see their comments there.
+	if err := r.checkLinkReferences(ctx, input.Data); err != nil {
+		return nil, err
+	}
+	if err := r.checkDynamicLinkReferences(ctx, input.Data); err != nil {
+		return nil, err
+	}
+
 	if r.schema.IsSystem {
 		return r.updateSystem(ctx, conn.db(), id, input, now)
 	}
@@ -466,16 +503,33 @@ func (r *Repository) updateSystem(ctx context.Context, db execer, id uuid.UUID, 
 // them here removes that as a possibility structurally, rather than relying
 // solely on RLS's WITH CHECK to reject the resulting cross-tenant row after
 // the fact.
+//
+// The rejection is a *runtime.ValidationError naming the field, not a bare
+// error. Sending an unknown or framework-managed key is a bad request, and a
+// bad request must come back as a 422 the caller can act on — before this,
+// `PATCH {"tenant_id": "<other tenant>"}` was correctly refused but answered
+// with `{"code":"internal_error"}`, which reads as "the server broke" rather
+// than "you may not write that field".
 func (r *Repository) checkWritableField(field string) error {
 	if _, ok := r.schema.FieldsByName[field]; ok {
 		return nil
+	}
+	// A dynamic link's companion type column is as writable as its value
+	// column: refusing it would make the pair unsettable and the reference
+	// meaningless.
+	for _, dl := range r.schema.DynamicLookups {
+		if field == dl.TypeColumn {
+			return nil
+		}
 	}
 	for _, f := range r.schema.Fields {
 		if f.Name == field {
 			return nil
 		}
 	}
-	return fmt.Errorf("field %q is not a writable field on entity %q", field, r.schema.QualifiedName)
+	return &runtime.ValidationError{Fields: map[string]string{
+		field: fmt.Sprintf("%q is not a writable field on %s", field, r.schema.QualifiedName),
+	}}
 }
 
 func (r *Repository) updateCustom(ctx context.Context, db execer, id uuid.UUID, input driver.UpdateInput, now time.Time) (*def.EntityRecord, error) {
@@ -542,6 +596,16 @@ func (r *Repository) BulkCreate(ctx context.Context, inputs []driver.CreateInput
 		conn := connFromContext(txCtx, r.pool)
 		db := conn.db()
 		now := time.Now().UTC()
+		// Same tenant-scoped Link/LinkList reference check the single-record
+		// write performs — an import must not be a way around it.
+		for _, in := range inputs {
+			if err := r.checkLinkReferences(txCtx, in.Data); err != nil {
+				return err
+			}
+			if err := r.checkDynamicLinkReferences(txCtx, in.Data); err != nil {
+				return err
+			}
+		}
 		var err error
 		if r.schema.IsSystem {
 			results, err = r.bulkCreateSystem(txCtx, db, tc.TenantID, inputs, now)
@@ -682,7 +746,7 @@ func (r *Repository) getByIDs(ctx context.Context, db execer, ids []uuid.UUID) (
 // BulkUpdate patches all records matching f. Hooks do not run.
 func (r *Repository) BulkUpdate(ctx context.Context, f *filter.Filter, patch driver.Patch) (int64, error) {
 	conn := connFromContext(ctx, r.pool)
-	where, err := sqlbuild.Build(f, 0)
+	where, err := sqlbuild.BuildWithAllowlist(f, 0, r.allow)
 	if err != nil {
 		return 0, fmt.Errorf("%s.BulkUpdate: %w", r.schema.TableName, err)
 	}
@@ -992,9 +1056,18 @@ func (r *Repository) systemColumnsAndScanner() (string, func(rowScanner) (*def.E
 		// repository-wide search) and is deliberately NOT touched here —
 		// fixing it without a real column to verify against would not meet
 		// this fix's own "root cause and regression tests are clear" bar.
+		// FieldTypeDynamicLink's value column is a uuid too, and gets the same
+		// typed destination for the same reason: scanned into a bare `any`,
+		// pgx/v5 decodes a uuid as [16]byte, which encoding/json marshals as
+		// sixteen integers rather than a UUID string. The companion
+		// "<field>_type" column is text and is absent from FieldsByName, so it
+		// falls through to the generic destination, which is correct for it.
 		isLink := make([]bool, len(fieldNames))
 		for i, name := range fieldNames {
-			isLink[i] = r.schema.FieldsByName[name].Type == def.FieldTypeLink
+			switch r.schema.FieldsByName[name].Type {
+			case def.FieldTypeLink, def.FieldTypeDynamicLink:
+				isLink[i] = true
+			}
 		}
 		fieldPtrs := make([]any, len(fieldNames))
 		for i := range fieldNames {
@@ -1062,12 +1135,27 @@ func (r *Repository) customColumnsAndScanner() (string, func(rowScanner) (*def.E
 	return cols, scan
 }
 
-// sortedFieldNames returns field names in a deterministic order (alphabetical).
-// Consistent column order is required for INSERT/SELECT to match correctly.
+// sortedFieldNames returns the COLUMN names of this entity's declared fields,
+// in a deterministic order (alphabetical). Consistent column order is required
+// for INSERT/SELECT to match correctly.
+//
+// Columns, not field names: a FieldTypeDynamicLink field owns two columns —
+// the value column, named after the field, and a "<field>_type" companion
+// holding the target entity's qualified name. Both must appear in every
+// SELECT and INSERT or a stored id does not reliably identify what it points
+// at, which is the partial implementation the sprint brief forbids.
+//
+// The companion appears in def.EntityRecord.Data under its own column name,
+// so a client reads and writes "attached_to" and "attached_to_type" as two
+// ordinary fields. That keeps the API surface honest about what is stored
+// without a second naming convention for callers to learn.
 func (r *Repository) sortedFieldNames() []string {
-	names := make([]string, 0, len(r.schema.FieldsByName))
+	names := make([]string, 0, len(r.schema.FieldsByName)+2)
 	for name := range r.schema.FieldsByName {
 		names = append(names, name)
+	}
+	for _, dl := range r.schema.DynamicLookups {
+		names = append(names, dl.TypeColumn)
 	}
 	// Simple insertion sort — field count is tiny (< 100).
 	for i := 1; i < len(names); i++ {

@@ -185,20 +185,22 @@ test('adaptResponse: a real error response passes through so amis\'s own error.c
   assert.deepStrictEqual(result, { data: backendBody });
 });
 
-test('adaptResponse: a real list response is reshaped to {items, total} matching the schema\'s itemsKey', function () {
+test('adaptResponse: a real list response is reshaped to {items, options, total} — items for the crud table\'s itemsKey, options for a Link picker reading the same endpoint', function () {
   var backendBody = {
     data: [{ id: 'a', description: 'One' }, { id: 'b', description: 'Two' }],
     meta: { total: 2, page: 1, page_size: 20 }
   };
   var result = adaptResponse(backendBody);
   assert.ok(!Object.prototype.hasOwnProperty.call(result, 'status'));
-  assert.deepStrictEqual(result, { data: { items: backendBody.data, total: 2 } });
+  assert.deepStrictEqual(result, {
+    data: { items: backendBody.data, options: backendBody.data, total: 2 }
+  });
 });
 
 test('adaptResponse: an empty list still reshapes correctly (no off-by-one on falsy data)', function () {
   var backendBody = { data: [], meta: { total: 0, page: 1, page_size: 20 } };
   var result = adaptResponse(backendBody);
-  assert.deepStrictEqual(result, { data: { items: [], total: 0 } });
+  assert.deepStrictEqual(result, { data: { items: [], options: [], total: 0 } });
 });
 
 /* ── recordIdFromPath (R.14 follow-up): proves the real bug behind "Edit:

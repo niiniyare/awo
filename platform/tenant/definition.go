@@ -47,6 +47,8 @@ var Definition = def.SystemDefinition{
 			Unique:    true,
 			Immutable: true, // slug is embedded in URLs and workflow IDs
 			MaxLen:    63,
+			// The applied constraint's name; see FieldDef.UniqueName.
+			UniqueName: "uq_platform_tenant_slug",
 		},
 		{
 			Name:    "status",
@@ -60,6 +62,11 @@ var Definition = def.SystemDefinition{
 				"ARCHIVED":  "default",
 			},
 			Default: func() any { return "PENDING" },
+			MaxLen:  20,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'PENDING'",
 		},
 		{
 			Name:    "plan",
@@ -67,6 +74,11 @@ var Definition = def.SystemDefinition{
 			Label:   "Subscription Plan",
 			Options: []string{"free", "starter", "growth", "enterprise"},
 			Default: func() any { return "free" },
+			MaxLen:  20,
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'free'",
 		},
 		{
 			Name:   "country",
@@ -80,6 +92,10 @@ var Definition = def.SystemDefinition{
 			Label:   "Locale",
 			MaxLen:  10,
 			Default: func() any { return "en-KE" },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'en-KE'",
 		},
 		{
 			Name:    "timezone",
@@ -87,6 +103,10 @@ var Definition = def.SystemDefinition{
 			Label:   "Timezone",
 			MaxLen:  64,
 			Default: func() any { return "Africa/Nairobi" },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'Africa/Nairobi'",
 		},
 		{
 			Name:    "currency",
@@ -94,6 +114,10 @@ var Definition = def.SystemDefinition{
 			Label:   "Currency Code",
 			MaxLen:  3,
 			Default: func() any { return "KES" },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "'KES'",
 		},
 		{
 			Name:     "contact_email",
@@ -145,6 +169,12 @@ var Definition = def.SystemDefinition{
 	Hooks: def.HookSet{
 		BeforeCreate: []def.BeforeCreateHook{&SlugValidator{}, &StatusValidator{}},
 		BeforeUpdate: []def.BeforeUpdateHook{&TransitionGuard{}},
+	},
+
+	// Indexes the applied migration carries.
+	Indexes: []def.IndexDef{
+		{Name: "idx_platform_tenant_status", Columns: []string{"status"}},
+		{Name: "idx_platform_tenant_plan", Columns: []string{"plan"}},
 	},
 
 	Permissions: def.PermissionSet{

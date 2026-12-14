@@ -36,6 +36,7 @@ func init() {
 		{Kind: widget.NodeFileUpload, DisplayName: "File Upload", IsInputField: true, FrameworkVersion: "1.0"},
 
 		// ── Display ───────────────────────────────────────────────────────────
+		{Kind: widget.NodeDynamicLink, DisplayName: "Polymorphic Reference", IsInputField: true, FrameworkVersion: "1.0"},
 		{Kind: widget.NodeStaticText, DisplayName: "Static Text", FrameworkVersion: "1.0"},
 		{Kind: widget.NodeBadge, DisplayName: "Badge", FrameworkVersion: "1.0"},
 		{Kind: widget.NodeSummaryCard, DisplayName: "Summary Card", IsContainer: true, FrameworkVersion: "1.0"},

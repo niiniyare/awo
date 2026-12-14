@@ -1,0 +1,30 @@
+-- Bootstrap 003: pg_trgm, the extension every generated trigram index needs.
+--
+-- # Why this is a bootstrap migration and not a module's own
+--
+-- pg_trgm was previously created ad hoc by two module migrations
+-- (platform/settings/001 and platform/metadata/001), each with a local comment
+-- explaining that bootstrap/001 was already applied everywhere and so could
+-- not be amended. That reasoning was right about 001 and wrong about the
+-- conclusion: it left the extension's availability dependent on migration
+-- ORDER rather than on the bootstrap tier.
+--
+-- Migration versions are Priority*1000 + LocalStep (migration/migration.go).
+-- settings is priority 21 and metadata 23, so pg_trgm did not exist until
+-- version 21001. Any module below that priority — iam at 20, tenant at 10,
+-- outbox at 5 — could not create a trigram index at all: the DDL fails with
+-- `operator class "gin_trgm_ops" does not exist for access method "gin"`.
+-- That was not hypothetical. It is exactly what happened when the schema
+-- generator, which emits a trigram index for every field declared Searchable,
+-- produced them for iam_user.email and iam_user.full_name.
+--
+-- Adding a NEW bootstrap step rather than editing 001 keeps the contract that
+-- an applied migration's meaning never changes: existing databases apply this
+-- as an ordinary pending migration, and CREATE EXTENSION IF NOT EXISTS is a
+-- no-op where the two module migrations already installed it.
+--
+-- The two module-level CREATE EXTENSION statements are deliberately left in
+-- place. They are idempotent, they are already applied in the field, and
+-- removing them would change what those versions mean.
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;

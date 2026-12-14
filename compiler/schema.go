@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"sort"
+
 	"awo.so/awo/auth"
 	"awo.so/awo/def"
 	"awo.so/awo/registry"
@@ -207,8 +209,50 @@ type EntitySchema struct {
 	// and batch paths are covered as well as generated CRUD.
 	ReadOnlyFields map[string]bool
 
+	// Indexes are the entity's declared composite / partial / non-unique
+	// index declarations, in declaration order. Consumed by the PostgreSQL
+	// schema generator; see [def.IndexDef].
+	Indexes []def.IndexDef
+
+	// Checks are the entity's declared table-level CHECK constraints.
+	Checks []def.CheckDef
+
+	// ExternalSchema is true when this entity's table is maintained by a
+	// hand-written migration rather than generated from its definition —
+	// see [def.SystemDefinition.ExternalSchema]. Schema generation and drift
+	// comparison skip it; the column contract does not.
+	ExternalSchema bool
+
 	// SearchableFields is the set of field names that are Searchable: true.
 	SearchableFields map[string]bool
+
+	// SearchFields is the ordered list of field names a free-text search
+	// (`GET {RoutePrefix}?q=<term>`) matches against, in entity declaration
+	// order so the generated SQL is deterministic.
+	//
+	// Membership is derived entirely from metadata: a field qualifies when it
+	// is a text type (Data, SmallText, LongText, NamingSeries), is NOT
+	// Sensitive, and is either declared Searchable or is this entity's
+	// [DisplayField]. The DisplayField is included because it is by
+	// definition the entity's human-readable name, and a Link picker that
+	// cannot search the name it displays is not a picker.
+	//
+	// Sensitive fields are excluded deliberately: a substring search over a
+	// withheld value is a read of that value one character at a time.
+	//
+	// Empty means this entity supports no free-text search; `?q=` is then a
+	// client error rather than a silently ignored parameter.
+	SearchFields []string
+
+	// DisplayField is the field that best names a record of this entity to a
+	// human — the value a Link picker shows instead of a UUID.
+	//
+	// Resolved at compile time from a fixed priority list (name, code, title,
+	// label, full_name, account_name), falling back to the first Searchable
+	// text field in declaration order, and finally to "id" when the entity
+	// declares nothing better. Deterministic: never derived from map
+	// iteration order.
+	DisplayField string
 
 	// FieldValidators maps field names to their custom validator functions.
 	// Extracted once at compile time from FieldDef.Validators.
@@ -229,6 +273,10 @@ type EntitySchema struct {
 	// compiled lookup metadata. Consumed by the SDUI generator to emit amis
 	// select controls with server-side search. Populated in Phase 2.5.
 	FieldLookups map[string]*CompiledLookup
+
+	// DynamicLookups maps FieldTypeDynamicLink field names to their compiled
+	// polymorphic lookup metadata. Populated in Phase 2.6.
+	DynamicLookups map[string]*CompiledDynamicLookup
 
 	// ── Runtime lifecycle data ────────────────────────────────────────────────
 
@@ -259,6 +307,12 @@ type EntitySchema struct {
 	def def.EntityDefinition
 }
 
+// SearchQueryParam is the single query parameter name the generated list API
+// accepts for free-text search: `GET {RoutePrefix}?q=<term>`. Declared here,
+// next to the lookup metadata that references it, so the compiler, the HTTP
+// handler and the SDUI adapter all name the same contract.
+const SearchQueryParam = "q"
+
 // CompiledLookup carries all metadata the SDUI generator needs to render a
 // FieldTypeLink field as an amis select control with server-side search.
 // It is derived entirely from compile-time information; no runtime entity
@@ -271,9 +325,27 @@ type CompiledLookup struct {
 	// TargetLabel is the human-readable singular label of the target entity.
 	TargetLabel string
 
-	// SearchURL is the amis API endpoint for autocomplete search.
-	// Format: /api/v1/{module}/{resource}?q=${keywords}&tenant_id=${tenant_id}
+	// SearchURL is the real, authenticated API endpoint a picker loads its
+	// options from: the target entity's own list route
+	// (/api/v1/{module}/{resource}), with no query string.
+	//
+	// It carries no tenant parameter by design. Tenant scope comes from the
+	// authenticated session (middleware.RequireTenantMatch plus PostgreSQL
+	// RLS); a client-supplied tenant in this URL would at best be ignored and
+	// at worst read as authoritative, which is exactly the class of bug
+	// Sprint 1 closed. See docs/audit/MVP_CAPABILITY_BASELINE.md §1.
 	SearchURL string
+
+	// SearchParam is the query parameter name a picker appends to [SearchURL]
+	// to filter options by what the user typed — always "q" when set, which
+	// is the one free-text search contract the generated list API implements
+	// (see [EntitySchema.SearchFields]).
+	//
+	// Empty when the target entity declares no searchable text field. A
+	// picker must then not offer server-side search at all: sending ?q= to an
+	// entity with no SearchFields is a 400, so emitting the parameter anyway
+	// would turn typing into an error instead of a filter.
+	SearchParam string
 
 	// ValueField is the field name to use as the option value (always "id").
 	ValueField string
@@ -286,6 +358,62 @@ type CompiledLookup struct {
 	// Multiple is true when the source field type is FieldTypeLinkList,
 	// producing a multi-select control.
 	Multiple bool
+}
+
+// CompiledDynamicLookup carries everything a polymorphic reference needs at
+// runtime and in the UI: which entities it may point at, and for each of them
+// the table to validate an id against and the route a picker searches.
+//
+// It exists because a dynamic link has no single target, so [CompiledLookup]
+// cannot describe one. The crucial property is that TargetsByName is keyed by
+// the SAME string stored in the "<field>_type" column — so resolving a stored
+// or submitted type to a table is a lookup in compiled metadata, never an
+// interpolation of client input into SQL.
+type CompiledDynamicLookup struct {
+	// Field is the value column's name; TypeColumn is its companion.
+	Field      string
+	TypeColumn string
+
+	// Targets are the permitted targets in a deterministic order (sorted by
+	// qualified name), so generated UI and generated DDL list them the same
+	// way every time.
+	Targets []*DynamicLinkTarget
+
+	// TargetsByName indexes Targets by qualified name — the value stored in
+	// TypeColumn. A name absent from this map is not a permitted target.
+	TargetsByName map[string]*DynamicLinkTarget
+}
+
+// TargetNames returns the permitted target names in deterministic order, for
+// error messages and generated option lists.
+func (d *CompiledDynamicLookup) TargetNames() []string {
+	out := make([]string, 0, len(d.Targets))
+	for _, t := range d.Targets {
+		out = append(out, t.QualifiedName)
+	}
+	return out
+}
+
+// DynamicLinkTarget is one permitted target of a polymorphic reference.
+type DynamicLinkTarget struct {
+	// QualifiedName is the entity name, and the exact value stored in the
+	// companion type column.
+	QualifiedName string
+
+	// TableName is the table an id is validated against. Taken from compiled
+	// metadata, never from request input.
+	TableName string
+
+	// Label is the target entity's human-readable singular label.
+	Label string
+
+	// RoutePrefix is the target's real list route, which a picker searches.
+	RoutePrefix string
+
+	// DisplayField and SearchParam mirror [CompiledLookup]'s fields for this
+	// target: what a picker shows, and whether it can search server-side.
+	DisplayField string
+	SearchParam  string
 }
 
 // RouteDescriptor describes a single HTTP route generated from an EntityDefinition.
@@ -394,6 +522,21 @@ func (c *compiler) compile() (*CompiledSchema, error) {
 		}
 	}
 
+	// Phase 2.6: build CompiledDynamicLookup for every DynamicLink field.
+	// registry.BuildFrom has already rejected an empty or unregistered target
+	// set, so every name here resolves.
+	for _, es := range schema.Entities {
+		for _, f := range es.Fields {
+			if f.Type != def.FieldTypeDynamicLink {
+				continue
+			}
+			dl := buildDynamicLookup(schema, f)
+			if dl != nil {
+				es.DynamicLookups[f.Name] = dl
+			}
+		}
+	}
+
 	// Phase 2.7: build dependency graph and check for circular FKs / orphaned links.
 	qualifiedNames := make(map[string]bool, len(schema.Entities))
 	for _, es := range schema.Entities {
@@ -452,6 +595,9 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 		Fields:              d.EntityFields(),
 		Edges:               d.EntityEdges(),
 		Actions:             d.EntityActions(),
+		Indexes:             d.EntityIndexes(),
+		Checks:              d.EntityChecks(),
+		ExternalSchema:      d.HasExternalSchema(),
 		Permissions:         d.EntityPermissions(),
 		Hooks:               d.EntityHooks(),
 		WorkflowTriggers:    d.EntityWorkflowTriggers(),
@@ -469,6 +615,7 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 		SearchableFields:    make(map[string]bool),
 		LinkTargets:         make(map[string]*EntitySchema),
 		FieldLookups:        make(map[string]*CompiledLookup),
+		DynamicLookups:      make(map[string]*CompiledDynamicLookup),
 		EdgeTargets:         make(map[string]*EntitySchema),
 	}
 
@@ -505,6 +652,9 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 		}
 	}
 
+	es.DisplayField = deriveDisplayField(es)
+	es.SearchFields = deriveSearchFields(es)
+
 	for _, e := range es.Edges {
 		es.EdgesByName[e.Name] = e
 	}
@@ -516,33 +666,111 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 	return es
 }
 
-// buildLookup constructs a CompiledLookup for a Link field targeting target.
-func buildLookup(target *EntitySchema, multiple bool) *CompiledLookup {
-	searchURL := target.RoutePrefix + "?q=${keywords}&tenant_id=${tenant_id}"
+// displayFieldPriority is the fixed preference order for [EntitySchema.DisplayField]:
+// the conventional "this is the record's name" column names, best first.
+var displayFieldPriority = []string{"name", "code", "title", "label", "full_name", "account_name"}
 
-	// Heuristic: pick the best label field from the target entity.
-	labelField := "id"
-	priority := []string{"name", "code", "title", "label", "full_name", "account_name"}
-	for _, candidate := range priority {
-		if _, ok := target.FieldsByName[candidate]; ok {
-			labelField = candidate
-			break
+// isSearchableTextType reports whether a field type can participate in a
+// free-text `?q=` search. Only string-shaped columns qualify — a substring
+// match against a uuid, numeric, boolean or jsonb column is either a type
+// error or a full-table cast, never what the user meant.
+func isSearchableTextType(t def.FieldType) bool {
+	switch t {
+	case def.FieldTypeData, def.FieldTypeSmallText, def.FieldTypeLongText, def.FieldTypeNamingSeries:
+		return true
+	}
+	return false
+}
+
+// deriveDisplayField resolves the field that names a record to a human.
+// Deterministic by construction: the priority list is fixed, and the
+// Searchable fallback walks es.Fields in declaration order rather than
+// iterating the SearchableFields map (whose order Go randomises, which made
+// both the generated picker label and the SDUI cache fingerprint vary
+// between runs for any entity with two or more searchable fields).
+func deriveDisplayField(es *EntitySchema) string {
+	for _, candidate := range displayFieldPriority {
+		if f, ok := es.FieldsByName[candidate]; ok && !f.Sensitive {
+			return candidate
 		}
 	}
-	// Also accept any field marked Searchable as a fallback.
-	if labelField == "id" {
-		for name := range target.SearchableFields {
-			labelField = name
-			break
+	for _, f := range es.Fields {
+		if f.Searchable && !f.Sensitive && isSearchableTextType(f.Type) {
+			return f.Name
 		}
+	}
+	return "id"
+}
+
+// deriveSearchFields resolves the ordered set of columns `?q=` matches.
+// See [EntitySchema.SearchFields] for the contract this implements.
+func deriveSearchFields(es *EntitySchema) []string {
+	var out []string
+	for _, f := range es.Fields {
+		if f.Sensitive || !isSearchableTextType(f.Type) {
+			continue
+		}
+		if f.Searchable || f.Name == es.DisplayField {
+			out = append(out, f.Name)
+		}
+	}
+	return out
+}
+
+// buildDynamicLookup constructs a CompiledDynamicLookup for a DynamicLink
+// field. Returns nil when no declared target resolves, which registry
+// validation already prevents.
+func buildDynamicLookup(schema *CompiledSchema, f def.FieldDef) *CompiledDynamicLookup {
+	names := append([]string(nil), f.LinkTargets...)
+	sort.Strings(names)
+
+	dl := &CompiledDynamicLookup{
+		Field:         f.Name,
+		TypeColumn:    f.Name + "_type",
+		TargetsByName: make(map[string]*DynamicLinkTarget, len(names)),
+	}
+	for _, name := range names {
+		target, ok := schema.ByName[name]
+		if !ok {
+			continue
+		}
+		searchParam := ""
+		if len(target.SearchFields) > 0 {
+			searchParam = SearchQueryParam
+		}
+		t := &DynamicLinkTarget{
+			QualifiedName: target.QualifiedName,
+			TableName:     target.TableName,
+			Label:         target.Label,
+			RoutePrefix:   target.RoutePrefix,
+			DisplayField:  target.DisplayField,
+			SearchParam:   searchParam,
+		}
+		dl.Targets = append(dl.Targets, t)
+		dl.TargetsByName[t.QualifiedName] = t
+	}
+	if len(dl.Targets) == 0 {
+		return nil
+	}
+	return dl
+}
+
+// buildLookup constructs a CompiledLookup for a Link field targeting target.
+func buildLookup(target *EntitySchema, multiple bool) *CompiledLookup {
+	// Server-side search is offered only when the target can actually serve
+	// it; see CompiledLookup.SearchParam.
+	searchParam := ""
+	if len(target.SearchFields) > 0 {
+		searchParam = SearchQueryParam
 	}
 
 	return &CompiledLookup{
 		TargetQualifiedName: target.QualifiedName,
 		TargetLabel:         target.Label,
-		SearchURL:           searchURL,
+		SearchURL:           target.RoutePrefix,
+		SearchParam:         searchParam,
 		ValueField:          "id",
-		LabelField:          labelField,
+		LabelField:          target.DisplayField,
 		Multiple:            multiple,
 	}
 }

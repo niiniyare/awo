@@ -151,6 +151,8 @@ func (r *DefaultRenderer) renderNode(n *widget.Node, ctx renderer.RendererContex
 		out, err = r.renderSignature(n)
 	case widget.NodeFileUpload:
 		out, err = r.renderFileUpload(n)
+	case widget.NodeDynamicLink:
+		out, err = r.renderDynamicLink(n)
 	case widget.NodeStaticText:
 		out, err = r.renderStaticText(n)
 	case widget.NodeBadge:
@@ -949,6 +951,13 @@ func (r *DefaultRenderer) renderMultiSelect(n *widget.Node) (map[string]any, err
 	if n.DataSource != nil && n.DataSource.URL != "" {
 		out["source"] = buildSourceMap(n.DataSource)
 		applyLabelValueFields(n.DataSource, out)
+		// A LinkList picker is a remote multi-select: the same server-side
+		// search a single Link picker gets, so selecting the fifth of two
+		// thousand related records does not depend on it being on page one.
+		if n.DataSource.SearchParam != "" {
+			out["searchable"] = true
+			applyRemoteSearch(n.DataSource, out)
+		}
 	} else if len(n.Options) > 0 {
 		opts := make([]map[string]any, len(n.Options))
 		for i, o := range n.Options {
@@ -961,14 +970,14 @@ func (r *DefaultRenderer) renderMultiSelect(n *widget.Node) (map[string]any, err
 
 func (r *DefaultRenderer) renderLookup(n *widget.Node) (map[string]any, error) {
 	out := map[string]any{
-		"type":         "select",
-		"searchable":   true,
-		"autoComplete": true,
+		"type":       "select",
+		"searchable": true,
 	}
 	applyCommon(n, out)
 	if n.DataSource != nil && n.DataSource.URL != "" {
 		out["source"] = buildSourceMap(n.DataSource)
 		applyLabelValueFields(n.DataSource, out)
+		applyRemoteSearch(n.DataSource, out)
 	}
 	return out, nil
 }
@@ -1061,6 +1070,108 @@ func (r *DefaultRenderer) renderFileUpload(n *widget.Node) (map[string]any, erro
 		out["maxSize"] = n.MaxFileSize
 	}
 	return out, nil
+}
+
+// renderDynamicLink emits a polymorphic reference as a dependent pair of
+// controls inside one group.
+//
+//   - A select bound to the "<field>_type" column, whose options are the
+//     permitted targets. Each option carries the target's own list route, and
+//     `autoFill` copies that route into a hidden field when the user picks a
+//     type. AMIS's option objects accept arbitrary extra keys, which is what
+//     makes this possible without the client knowing any URLs.
+//   - A searchable select bound to the value column, whose `source` reads the
+//     hidden route field. Until a type is chosen the source is unresolved and
+//     the picker has nothing to offer, which is correct: there is no record
+//     list until the kind of record is known.
+//
+// `clearValueOnHidden` and the reset on type change matter: an id chosen for
+// one target is meaningless under another, and leaving it behind would submit
+// a pair whose type and id disagree. The server rejects that pair anyway
+// (contrib/pgx.checkDynamicLinkReferences), but a form that lets the user
+// build it is a form that wastes their time.
+func (r *DefaultRenderer) renderDynamicLink(n *widget.Node) (map[string]any, error) {
+	if len(n.DynamicTargets) == 0 {
+		// No permitted target set: nothing can be offered safely. The
+		// generator maps this case to NodeStaticText, so reaching here means a
+		// caller built the node by hand.
+		return r.renderStaticText(n)
+	}
+
+	typeField := n.TypeFieldName
+	if typeField == "" {
+		typeField = n.Name + "_type"
+	}
+	routeField := "_" + n.Name + "_route"
+	searchField := "_" + n.Name + "_search"
+
+	options := make([]map[string]any, 0, len(n.DynamicTargets))
+	for _, t := range n.DynamicTargets {
+		label := t.Label
+		if label == "" {
+			label = t.Name
+		}
+		search := ""
+		if t.SearchParam != "" {
+			search = t.ListURL + "?" + t.SearchParam + "=$term"
+		}
+		options = append(options, map[string]any{
+			"label": sanitizeText(label),
+			"value": t.Name,
+			// Extra keys autoFill copies into the form when this option is
+			// chosen. They are data, not URLs the client invents.
+			"listUrl":    t.ListURL,
+			"searchUrl":  search,
+			"labelField": t.LabelField,
+		})
+	}
+
+	typeControl := map[string]any{
+		"type":     "select",
+		"name":     typeField,
+		"label":    sanitizeText(n.Label) + " type",
+		"options":  options,
+		"required": n.Required,
+		// Writes the chosen target's route into the hidden fields the record
+		// picker below reads.
+		"autoFill": map[string]any{
+			routeField:  "${listUrl}",
+			searchField: "${searchUrl}",
+		},
+	}
+	if n.ReadOnly {
+		typeControl["disabled"] = true
+	}
+
+	recordControl := map[string]any{
+		"type":       "select",
+		"name":       n.Name,
+		"label":      sanitizeText(n.Label),
+		"searchable": true,
+		"required":   n.Required,
+		// Unresolved until a type is chosen — deliberately: there is no record
+		// list before the kind of record is known.
+		"source":       "${" + routeField + "}",
+		"autoComplete": "${" + searchField + "}",
+		"valueField":   "id",
+		// A record chosen under one target means nothing under another.
+		"clearValueOnHidden": true,
+		"hiddenOn":           "${!" + typeField + "}",
+	}
+	if n.ReadOnly {
+		recordControl["disabled"] = true
+	}
+
+	return map[string]any{
+		"type": "group",
+		"name": n.Name + "_group",
+		"body": []any{
+			typeControl,
+			recordControl,
+			map[string]any{"type": "hidden", "name": routeField},
+			map[string]any{"type": "hidden", "name": searchField},
+		},
+	}, nil
 }
 
 func (r *DefaultRenderer) renderStaticText(n *widget.Node) (map[string]any, error) {
@@ -1375,6 +1486,36 @@ func buildSourceMap(ds *widget.DataSource) map[string]any {
 		"method": methodOrDefault(ds.Method),
 	}
 	return src
+}
+
+// applyRemoteSearch wires server-side option search onto a select control.
+//
+// AMIS distinguishes two things this used to conflate. `searchable: true`
+// gives the dropdown a filter box over the options it has already loaded —
+// which, against a paginated API, means "filter the first 20 records".
+// `autoComplete` is the API AMIS calls with what the user typed, and it is
+// what makes the picker search the whole table. The previous
+// `"autoComplete": true` was neither: AMIS expects an API there, so a boolean
+// configured nothing at all, and every generated Link picker silently
+// searched only its first page.
+//
+// `$term` is AMIS's own binding for the typed text. The parameter name comes
+// from the compiled lookup (always "q" when set), so the URL this emits is
+// exactly the contract api/handler/list_query.go implements — the entity's
+// real, authenticated, tenant-scoped list route, with no tenant parameter of
+// its own.
+func applyRemoteSearch(ds *widget.DataSource, out map[string]any) {
+	if ds == nil || ds.URL == "" || ds.SearchParam == "" {
+		return
+	}
+	sep := "?"
+	if strings.Contains(ds.URL, "?") {
+		sep = "&"
+	}
+	out["autoComplete"] = map[string]any{
+		"url":    ds.URL + sep + ds.SearchParam + "=$term",
+		"method": methodOrDefault(ds.Method),
+	}
 }
 
 func applyLabelValueFields(ds *widget.DataSource, out map[string]any) {

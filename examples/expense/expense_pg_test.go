@@ -84,6 +84,15 @@ func setupExpenseService(t *testing.T) (svc *service.EntityService, pool *pgxpoo
 	require.NoError(t, err, "read real business_expense migration")
 	testdb.ApplySQL(t, p, string(migrationSQL))
 	testdb.ApplySQL(t, p, `GRANT SELECT, INSERT, UPDATE, DELETE ON business_expense TO `+testdb.AppRole+`;`)
+	// The serving role must be able to READ a Link field's target table: a
+	// write naming submitted_by is now validated against iam_user under the
+	// caller's own tenant scope, because the foreign key cannot do that
+	// (PostgreSQL evaluates FK checks with RLS bypassed — see
+	// contrib/pgx/link_references.go). Any entity reachable as a link target
+	// already has a generated read route, so this grant is not a new
+	// privilege requirement — the stub table above simply never needed it
+	// while nothing read it.
+	testdb.ApplySQL(t, p, `GRANT SELECT ON iam_user TO `+testdb.AppRole+`;`)
 
 	repo := contribpgx.NewRepository(p, es)
 	pipeline := runtime.NewPipeline(schema, audit.NoopAuditWriter{})

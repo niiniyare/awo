@@ -41,6 +41,19 @@ type EntityDefinition interface {
 	// EntityFields returns all field definitions.
 	EntityFields() []FieldDef
 
+	// EntityIndexes returns index and composite-unique declarations that no
+	// single [FieldDef] can express. Empty for entities that declare none.
+	EntityIndexes() []IndexDef
+
+	// EntityChecks returns table-level CHECK constraints that span more than
+	// one column. Empty for entities that declare none.
+	EntityChecks() []CheckDef
+
+	// HasExternalSchema reports whether this entity's table is maintained by a
+	// hand-written migration rather than generated from the definition.
+	// See [SystemDefinition.ExternalSchema].
+	HasExternalSchema() bool
+
 	// EntityEdges returns all edge definitions.
 	EntityEdges() []EdgeDef
 
@@ -150,6 +163,37 @@ type SystemDefinition struct {
 	// Fields declares all typed columns for this entity.
 	Fields []FieldDef
 
+	// Indexes declares composite, partial and non-unique indexes. A
+	// single-column uniqueness guarantee is simpler to declare as
+	// [FieldDef.Unique]; everything else belongs here.
+	Indexes []IndexDef
+
+	// Checks declares table-level CHECK constraints spanning several columns.
+	// A single-column constraint derivable from the field itself (a Select
+	// option set, a numeric Min/Max) is emitted automatically and does not
+	// belong here.
+	Checks []CheckDef
+
+	// ExternalSchema marks an entity whose table is maintained by a
+	// hand-written migration rather than generated from this definition.
+	//
+	// It exists for a specific, real situation rather than as an escape
+	// hatch: a table whose isolation model the metadata contract cannot
+	// express. platform_setting is the example — it is genuinely
+	// tenant-isolated, but by a (scope, scope_ref) pair under two bespoke RLS
+	// policies that separate read visibility from write authority, not by a
+	// tenant_id column. The schema generator has no vocabulary for that, so
+	// claiming authority over the table would mean generating something
+	// weaker than what is deployed.
+	//
+	// An external-schema entity is excluded from schema generation and from
+	// drift comparison, and is listed in the sprint report's exception
+	// register. It is NOT excluded from the column-contract check: the
+	// repository still builds its SELECT list from this definition, so the
+	// declared fields and the framework column flags must still describe the
+	// real table.
+	ExternalSchema bool
+
 	// Edges declares all relationships to other entities.
 	Edges []EdgeDef
 
@@ -227,6 +271,9 @@ func (d *SystemDefinition) EntityLabelPlural() string {
 func (d *SystemDefinition) EntityPluralName() string         { return d.PluralName }
 func (d *SystemDefinition) EntityDescription() string        { return d.Description }
 func (d *SystemDefinition) EntityFields() []FieldDef         { return d.Fields }
+func (d *SystemDefinition) EntityIndexes() []IndexDef        { return d.Indexes }
+func (d *SystemDefinition) EntityChecks() []CheckDef         { return d.Checks }
+func (d *SystemDefinition) HasExternalSchema() bool          { return d.ExternalSchema }
 func (d *SystemDefinition) EntityEdges() []EdgeDef           { return d.Edges }
 func (d *SystemDefinition) EntityHooks() HookSet             { return d.Hooks }
 func (d *SystemDefinition) EntityPermissions() PermissionSet { return d.Permissions }
@@ -282,6 +329,11 @@ type CustomDefinition struct {
 	// Fields declares the logical fields. Each field maps to a key in the
 	// JSONB document. The compiler generates GIN indexes for Searchable fields.
 	Fields []FieldDef
+
+	// Indexes declares composite, partial and non-unique indexes. A
+	// single-column uniqueness guarantee is simpler to declare as
+	// [FieldDef.Unique]; everything else belongs here.
+	Indexes []IndexDef
 
 	// Edges declares relationships to other entities.
 	Edges []EdgeDef
@@ -339,6 +391,9 @@ func (d *CustomDefinition) EntityLabelPlural() string {
 func (d *CustomDefinition) EntityPluralName() string         { return d.PluralName }
 func (d *CustomDefinition) EntityDescription() string        { return d.Description }
 func (d *CustomDefinition) EntityFields() []FieldDef         { return d.Fields }
+func (d *CustomDefinition) EntityIndexes() []IndexDef        { return d.Indexes }
+func (d *CustomDefinition) EntityChecks() []CheckDef         { return nil }
+func (d *CustomDefinition) HasExternalSchema() bool          { return false }
 func (d *CustomDefinition) EntityEdges() []EdgeDef           { return d.Edges }
 func (d *CustomDefinition) EntityHooks() HookSet             { return d.Hooks }
 func (d *CustomDefinition) EntityPermissions() PermissionSet { return d.Permissions }

@@ -144,11 +144,16 @@ VALUES ('%s','%s','%s', 4242.00, 'other', 'approved', '%s');`,
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
 	require.NoError(t, router.Register(app, schema, router.RegisterOptions{
-		Pool:         pool,
-		IAM:          sessions,
-		Tenants:      contribpgx.NewRepository(pool, tenantSchema),
-		Authz:        evaluator,
-		AuditWriter:  audit.NewTransactionalWriter(contribpgx.NewPoolQuerier(pool), audit.NewSanitizer(), audit.NewRiskScorer()),
+		Pool:        pool,
+		IAM:         sessions,
+		Tenants:     contribpgx.NewRepository(pool, tenantSchema),
+		Authz:       evaluator,
+		AuditWriter: audit.NewTransactionalWriter(contribpgx.NewPoolQuerier(pool), audit.NewSanitizer(), audit.NewRiskScorer()),
+		// Without AuditQueryer the router falls back to audit.NoopQueryer and
+		// every /history response is an empty array — the write side was real
+		// all along, the read side was never wired, so step 11 was asserting
+		// against a stub rather than against the audit trail.
+		AuditQueryer: audit.NewPoolQueryer(pool),
 		LinkResolver: contribpgx.NewLinkResolver(pool),
 		SDUIEngine:   newSDUIEngine(t),
 	}))
@@ -173,17 +178,27 @@ func (d *expenseDemo) req(t *testing.T, method, path, tenant, body string) (int,
 }
 
 // row reads one column of one expense row as the table owner — ground truth.
+//
+// The column is cast to text in SQL rather than scanned into an `any`.
+// Scanning a uuid column into an interface gives pgx's native [16]byte, which
+// formats as "[34 8 117 ...]" and compares equal to no UUID string any
+// assertion would reasonably write — a ground-truth helper that cannot be
+// compared against is not ground truth. ::text also makes numeric and
+// timestamptz columns comparable without per-type scan targets.
 func (d *expenseDemo) row(t *testing.T, column string, id uuid.UUID) (any, bool) {
 	t.Helper()
 	testdb.ResetRole(t, d.pool)
 	defer func() { _ = testdb.TryActivateTenant(d.pool, d.tenantA) }()
-	var v any
+	var v *string
 	err := d.pool.QueryRow(context.Background(),
-		fmt.Sprintf(`SELECT %s FROM business_expense WHERE id = $1`, column), id).Scan(&v)
+		fmt.Sprintf(`SELECT %s::text FROM business_expense WHERE id = $1`, column), id).Scan(&v)
 	if err != nil {
 		return nil, false
 	}
-	return v, true
+	if v == nil {
+		return nil, true
+	}
+	return *v, true
 }
 
 // TestMVPDemo_Expense_SDUI_PG is the eleven-step demonstration.

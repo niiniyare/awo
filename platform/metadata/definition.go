@@ -17,10 +17,17 @@ import (
 // CustomFieldDefinition is the platform_custom_field entity.
 // One record = one tenant-defined extension field on one entity.
 var CustomFieldDefinition = def.SystemDefinition{
-	Name:        "custom_field",
-	Module:      "platform",
-	Label:       "Custom Field",
-	LabelPlural: "Custom Fields",
+
+	// NoCustomFields: the applied table has no custom_fields column.
+	// Declaring the default (present) made every read of this entity fail
+	// with `column ... custom_fields does not exist` — contrib/pgx appends
+	// the column to its SELECT list from this flag. Proven by cmd/migrate's
+	// column-contract test.
+	NoCustomFields: true,
+	Name:           "custom_field",
+	Module:         "platform",
+	Label:          "Custom Field",
+	LabelPlural:    "Custom Fields",
 
 	Fields: []def.FieldDef{
 		{
@@ -57,6 +64,7 @@ var CustomFieldDefinition = def.SystemDefinition{
 				"bool", "date", "datetime", "time",
 				"select", "json",
 			},
+			MaxLen: 20,
 		},
 		{
 			Name:  "options",
@@ -69,6 +77,10 @@ var CustomFieldDefinition = def.SystemDefinition{
 			Type:    def.FieldTypeBool,
 			Label:   "Required",
 			Default: func() any { return false },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "false",
 		},
 		{
 			Name:  "default_value",
@@ -80,13 +92,31 @@ var CustomFieldDefinition = def.SystemDefinition{
 			Type:    def.FieldTypeBool,
 			Label:   "Active",
 			Default: func() any { return true },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "true",
 		},
 		{
 			Name:    "sort_order",
 			Type:    def.FieldTypeInt,
 			Label:   "Sort Order",
 			Default: func() any { return 0 },
+			// NOT NULL in the applied column.
+			Required: true,
+			// Database-level default, as applied.
+			DefaultSQL: "0",
 		},
+	},
+
+	Indexes: []def.IndexDef{
+		{
+			Name:    "platform_custom_field_unique",
+			Columns: []string{"tenant_id", "entity_name", "field_name"},
+			Unique:  true,
+			Comment: "one definition per custom field per entity per tenant",
+		},
+		{Name: "platform_custom_field_entity_idx", Columns: []string{"entity_name"}},
 	},
 
 	Hooks: def.HookSet{

@@ -99,8 +99,15 @@ func runSchemaV2(args []string) error {
 		return schemaInspect(gf)
 	case "fingerprint":
 		return schemaFingerprint(gf)
+	case "sql":
+		return runSchemaSQL(gf, rest[1:])
+	case "diff":
+		return runSchemaDiff(gf, rest[1:])
+	case "check":
+		return runSchemaCheck(gf, rest[1:])
 	default:
-		return fmt.Errorf("unknown schema sub-command %q (use: compile, validate, graph, inspect, fingerprint)", sub)
+		return fmt.Errorf("unknown schema sub-command %q "+
+			"(use: compile, validate, graph, inspect, fingerprint, sql, diff, check)", sub)
 	}
 }
 
