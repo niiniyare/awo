@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS platform_custom_field (
 
 ALTER TABLE platform_custom_field ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_custom_field FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON platform_custom_field;
 CREATE POLICY tenant_isolation ON platform_custom_field
     USING (tenant_id = current_tenant_id());
 

@@ -118,6 +118,27 @@ type FieldDef struct {
 
 	// Min and Max constrain numeric field values. Only effective for
 	// FieldTypeInt, FieldTypeFloat, and FieldTypeCurrency.
+	// IntWidth selects the PostgreSQL integer width for a [FieldTypeInt]
+	// field: 32 emits `integer`, 64 emits `bigint`.
+	//
+	// Zero means 64. That default is deliberate and must not change: bigint is
+	// the right width for anything that counts money, rows or sequence
+	// positions, and silently narrowing an existing column to `integer` would
+	// be a data-loss migration dressed up as a type correction.
+	//
+	// Declare 32 when the applied column genuinely is `integer` and should
+	// stay that way. Three deployed columns are exactly this case —
+	// platform_organization.depth, platform_org_type.sort_order and
+	// platform_custom_field.sort_order are small ordinals whose tables were
+	// written by hand as INTEGER. Before this field existed they were carried
+	// as unexplained differences between metadata and the schema; now metadata
+	// describes them.
+	//
+	// Any value other than 0, 32 or 64 is a compile error, as is setting it on
+	// a field that is not a FieldTypeInt — a width that silently does nothing
+	// is worse than one that is refused.
+	IntWidth int
+
 	Min *float64
 	Max *float64
 

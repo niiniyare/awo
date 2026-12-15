@@ -99,25 +99,16 @@ var infrastructureTables = map[string]string{
 //
 // Adding an entry is how a divergence stops failing CI. That is the point:
 // it takes an edit and a sentence, so nobody silences a finding by accident.
-var acceptedDifferences = map[string]string{
-	// The applied columns are `integer`; metadata maps FieldTypeInt to
-	// `bigint`, which is the right default for anything that counts money or
-	// rows. All three are small ordinals (a display sort order, a tree
-	// depth), so `integer` is genuinely adequate and `bigint` is genuinely
-	// what a fresh table should get.
-	//
-	// Widening integer → bigint cannot lose data, but it rewrites the table
-	// under an ACCESS EXCLUSIVE lock. Three table rewrites to change nothing
-	// observable is a worse trade than carrying the difference, so it is
-	// carried. The metadata contract has no way to say "32-bit is enough"
-	// today; see the sprint report's "Next recommendation".
-	"platform_custom_field.sort_order": "FieldTypeInt maps to bigint; applied column is integer. " +
-		"Widening is safe but rewrites the table for no observable gain.",
-	"platform_org_type.sort_order": "FieldTypeInt maps to bigint; applied column is integer. " +
-		"Widening is safe but rewrites the table for no observable gain.",
-	"platform_organization.depth": "FieldTypeInt maps to bigint; applied column is integer. " +
-		"Widening is safe but rewrites the table for no observable gain.",
-}
+//
+// **It is currently empty, and that is the result worth protecting.** Sprint 3
+// left three entries here — platform_organization.depth,
+// platform_org_type.sort_order and platform_custom_field.sort_order, each
+// declared FieldTypeInt (bigint) against an applied INTEGER column. Sprint 3.1
+// removed them by making metadata able to say what the columns are
+// (def.FieldDef.IntWidth), rather than by suppressing the comparison. The
+// mechanism stays because the next genuine exception will need it; an empty
+// register is a claim, not a formality.
+var acceptedDifferences = map[string]string{}
 
 // unacceptedChanges filters out the differences the register accepts.
 func unacceptedChanges(d *dbschema.Diff) []dbschema.Change {

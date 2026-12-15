@@ -309,6 +309,48 @@ func validateDefinition(d def.EntityDefinition, byQName map[string]def.EntityDef
 			))
 		}
 
+		// IntWidth must be a supported width, and must be on an integer field.
+		//
+		// A width that silently does nothing is worse than one that is
+		// refused: an author who writes IntWidth: 16 on a currency field has a
+		// wrong mental model, and the only moment to correct it is now.
+		if f.IntWidth != 0 {
+			if f.Type != def.FieldTypeInt {
+				errs = append(errs, fmt.Sprintf(
+					"entity %q: field %q sets IntWidth but is not a FieldTypeInt "+
+						"(the width of every other numeric type is fixed)", qname, f.Name,
+				))
+			}
+			if f.IntWidth != 32 && f.IntWidth != 64 {
+				errs = append(errs, fmt.Sprintf(
+					"entity %q: field %q has IntWidth %d; only 32 (integer) and 64 (bigint) "+
+						"are supported, and 0 means 64", qname, f.Name, f.IntWidth,
+				))
+			}
+		}
+
+		// A declared bound that the chosen width cannot hold is a metadata
+		// contradiction, not a runtime surprise. Checked here rather than left
+		// to PostgreSQL, because the generated CHECK would be unsatisfiable:
+		// no value of an integer column can exceed 2147483647, so a Max above
+		// it can never be reached and a Min below -2147483648 can never be
+		// respected.
+		if f.Type == def.FieldTypeInt && f.IntWidth == 32 {
+			const maxInt32, minInt32 = 2147483647.0, -2147483648.0
+			if f.Max != nil && *f.Max > maxInt32 {
+				errs = append(errs, fmt.Sprintf(
+					"entity %q: field %q declares Max %v, which an IntWidth 32 column "+
+						"(integer, max %d) cannot hold", qname, f.Name, *f.Max, int64(maxInt32),
+				))
+			}
+			if f.Min != nil && *f.Min < minInt32 {
+				errs = append(errs, fmt.Sprintf(
+					"entity %q: field %q declares Min %v, which an IntWidth 32 column "+
+						"(integer, min %d) cannot hold", qname, f.Name, *f.Min, int64(minInt32),
+				))
+			}
+		}
+
 		// NamingSeries requires a Series pattern.
 		if f.Type == def.FieldTypeNamingSeries && f.Series == "" {
 			errs = append(errs, fmt.Sprintf(

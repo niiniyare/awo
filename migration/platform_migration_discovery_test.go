@@ -144,3 +144,72 @@ func TestPlatformMigrationDiscovery_EveryModuleIsRegisteredAndConforms(t *testin
 		})
 	}
 }
+
+// TestPlatformMigrationDiscovery_EveryUpHasAMatchingDown asserts that every
+// conforming up migration in a platform module has a down migration with the
+// identical version prefix and description, and vice versa.
+//
+// This is a distinct failure mode from the one the test above catches. A
+// module can be perfectly registered, imported and named, and still be
+// impossible to roll back — migration.BuildFS simply omits a step's down file
+// when it is absent (readSteps leaves step.down empty), so golang-migrate
+// reports no error at all and the gap only surfaces when an operator tries to
+// roll back an incident and finds the step is one-way. Equally, a down file
+// with no matching up is dead weight that will never run.
+func TestPlatformMigrationDiscovery_EveryUpHasAMatchingDown(t *testing.T) {
+	root := repoRoot(t)
+
+	dirs, err := filepath.Glob(filepath.Join(root, "platform", "*", "migrations"))
+	if err != nil {
+		t.Fatalf("glob platform/*/migrations: %v", err)
+	}
+	if len(dirs) == 0 {
+		t.Fatal("expected at least one platform/*/migrations directory, found none — test setup is likely broken")
+	}
+
+	for _, dir := range dirs {
+		moduleName := filepath.Base(filepath.Dir(dir))
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read dir %s: %v", dir, err)
+		}
+
+		t.Run(moduleName, func(t *testing.T) {
+			ups := map[string]bool{}
+			downs := map[string]bool{}
+			for _, e := range entries {
+				name := e.Name()
+				if e.IsDir() || filepath.Ext(name) != ".sql" {
+					continue
+				}
+				// Only conforming files are loadable at all; non-conforming
+				// ones are already reported by the test above, and the known
+				// dormant set is deliberately out of scope here too.
+				if !filenameConvention.MatchString(name) {
+					continue
+				}
+				switch {
+				case bytes.HasSuffix([]byte(name), []byte(".up.sql")):
+					ups[name[:len(name)-len(".up.sql")]] = true
+				case bytes.HasSuffix([]byte(name), []byte(".down.sql")):
+					downs[name[:len(name)-len(".down.sql")]] = true
+				}
+			}
+
+			for stem := range ups {
+				if !downs[stem] {
+					t.Errorf("platform/%s/migrations/%s.up.sql has no matching %s.down.sql — "+
+						"this step is silently irreversible: migration.BuildFS omits the down file "+
+						"entirely rather than failing, so a rollback stops here with no error",
+						moduleName, stem, stem)
+				}
+			}
+			for stem := range downs {
+				if !ups[stem] {
+					t.Errorf("platform/%s/migrations/%s.down.sql has no matching %s.up.sql — "+
+						"dead rollback SQL that can never run", moduleName, stem, stem)
+				}
+			}
+		})
+	}
+}

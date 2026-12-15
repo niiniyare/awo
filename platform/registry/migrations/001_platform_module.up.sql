@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS platform_tenant_module (
 
 ALTER TABLE platform_tenant_module ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_tenant_module FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON platform_tenant_module;
 CREATE POLICY tenant_isolation ON platform_tenant_module
     USING (tenant_id = current_tenant_id());
 

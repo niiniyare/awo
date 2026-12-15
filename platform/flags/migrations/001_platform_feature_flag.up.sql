@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS platform_flag_tenant_override (
 
 ALTER TABLE platform_flag_tenant_override ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_flag_tenant_override FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON platform_flag_tenant_override;
 CREATE POLICY tenant_isolation ON platform_flag_tenant_override
     USING (tenant_id = current_tenant_id());
 

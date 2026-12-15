@@ -205,8 +205,11 @@ func TestValidateServingRole_RejectsSuperuserRole(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected bootstrap.Run to reject a superuser role, got nil error")
 	}
-	if !strings.Contains(err.Error(), "superuser") {
-		t.Errorf("expected error to mention \"superuser\", got: %v", err)
+	// "has SUPERUSER", not bare "superuser": the remediation text itself
+	// contains the substring "NOSUPERUSER", which would make a bare
+	// substring check pass even if the attribute were never detected.
+	if !strings.Contains(err.Error(), "has SUPERUSER") {
+		t.Errorf("expected error to report the SUPERUSER attribute, got: %v", err)
 	}
 }
 
@@ -225,8 +228,8 @@ func TestValidateServingRole_RejectsBypassRLSRole(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected bootstrap.Run to reject a BYPASSRLS role, got nil error")
 	}
-	if !strings.Contains(err.Error(), "bypassrls") {
-		t.Errorf("expected error to mention \"bypassrls\", got: %v", err)
+	if !strings.Contains(err.Error(), "has BYPASSRLS") {
+		t.Errorf("expected error to report the BYPASSRLS attribute, got: %v", err)
 	}
 }
 
@@ -253,8 +256,12 @@ func TestValidateServingRole_RejectsRoleThatCanAssumeBypassViaMembership(t *test
 	if err == nil {
 		t.Fatal("expected bootstrap.Run to reject a role that can assume BYPASSRLS via membership, got nil error")
 	}
-	if !strings.Contains(err.Error(), "bypassrls") {
-		t.Errorf("expected error to mention \"bypassrls\", got: %v", err)
+	if !strings.Contains(err.Error(), "has BYPASSRLS") {
+		t.Errorf("expected error to report the BYPASSRLS attribute, got: %v", err)
+	}
+	// The escalation path itself must be named, not just the attribute.
+	if !strings.Contains(err.Error(), "can SET ROLE to") {
+		t.Errorf("expected error to report the SET ROLE escalation path, got: %v", err)
 	}
 }
 
@@ -273,8 +280,8 @@ func TestValidateServingRole_RejectsRoleWithCreaterole(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected bootstrap.Run to reject a CREATEROLE role, got nil error")
 	}
-	if !strings.Contains(err.Error(), "createrole") {
-		t.Errorf("expected error to mention \"createrole\", got: %v", err)
+	if !strings.Contains(err.Error(), "has CREATEROLE") {
+		t.Errorf("expected error to report the CREATEROLE attribute, got: %v", err)
 	}
 }
 
@@ -440,5 +447,269 @@ func TestValidateServingRole_ConnectionPoolAppliesRoleToAllConnections(t *testin
 		if err != nil {
 			t.Errorf("concurrent connection %d: %v", i, err)
 		}
+	}
+}
+
+// ── Table-ownership safety ───────────────────────────────────────────────
+//
+// FORCE ROW LEVEL SECURITY subjects a table's owner to its policies during
+// ordinary queries, which makes ownership look harmless. It is not: an owner
+// can DISABLE ROW LEVEL SECURITY, NO FORCE ROW LEVEL SECURITY, DROP POLICY,
+// or add a permissive policy of its own, and then read every tenant's rows.
+// The tests below prove both halves of that argument — that the startup gate
+// rejects a connection which owns (or can become the owner of) an
+// RLS-protected table, and that a correctly restricted serving role is in
+// fact powerless to touch RLS configuration or ownership.
+
+// createRLSTableOwnedBy creates a uniquely-named RLS-enabled, FORCE-RLS
+// table owned by owner, and registers cleanup to drop it. Creation runs as
+// root and ownership is then transferred, because the owner role in these
+// tests deliberately has no CREATE privilege of its own — what is under test
+// is ownership, not the ability to create.
+func createRLSTableOwnedBy(t *testing.T, ctx context.Context, root *pgxpool.Pool, owner string) string {
+	t.Helper()
+	table := "awo_test_owned_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	ddl := fmt.Sprintf(`
+CREATE TABLE %[1]s (
+    id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id uuid NOT NULL,
+    label     text NOT NULL
+);
+ALTER TABLE %[1]s ENABLE ROW LEVEL SECURITY;
+ALTER TABLE %[1]s FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON %[1]s USING (tenant_id = current_tenant_id());
+ALTER TABLE %[1]s OWNER TO %[2]s;
+`, table, owner)
+	if _, err := root.Exec(ctx, ddl); err != nil {
+		t.Fatalf("createRLSTableOwnedBy(%s): %v", owner, err)
+	}
+	t.Cleanup(func() {
+		_, _ = root.Exec(context.Background(), fmt.Sprintf(`DROP TABLE IF EXISTS %s`, table))
+	})
+	return table
+}
+
+// TestValidateServingRole_RejectsRoleOwningRLSProtectedTable covers the case
+// FORCE ROW LEVEL SECURITY most convincingly appears to handle and does not:
+// a role with no unsafe attribute at all, which simply owns a protected table.
+func TestValidateServingRole_RejectsRoleOwningRLSProtectedTable(t *testing.T) {
+	ctx := context.Background()
+	dsn := testDBURL(t)
+	root := openRootPool(t, ctx, dsn)
+
+	roleName, rolePassword := createRole(t, ctx, root,
+		"LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT")
+	table := createRLSTableOwnedBy(t, ctx, root, roleName)
+
+	cfg := Config{DatabaseURL: dsnWithCredentials(t, dsn, roleName, rolePassword),
+		RedisURL: testRedisURL(), AppName: "role-safety-test"}
+	result, err := Run(ctx, cfg)
+	if result != nil {
+		Shutdown(ctx, result)
+	}
+	if err == nil {
+		t.Fatal("expected bootstrap.Run to reject a role that owns an RLS-protected table, got nil error")
+	}
+	if !strings.Contains(err.Error(), "owns") {
+		t.Errorf("expected error to report table ownership, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), table) {
+		t.Errorf("expected error to name the offending table %q, got: %v", table, err)
+	}
+	if !strings.Contains(err.Error(), roleName) {
+		t.Errorf("expected error to name the offending role %q, got: %v", roleName, err)
+	}
+}
+
+// TestValidateServingRole_RejectsRoleThatCanAssumeTableOwner proves the gate
+// follows the escalation path rather than only inspecting the login role: the
+// connecting role owns nothing itself, but can SET ROLE to the role that does.
+func TestValidateServingRole_RejectsRoleThatCanAssumeTableOwner(t *testing.T) {
+	ctx := context.Background()
+	dsn := testDBURL(t)
+	root := openRootPool(t, ctx, dsn)
+
+	// ownerRole owns the protected table and is never connected to directly.
+	ownerRole, _ := createRole(t, ctx, root,
+		"NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT")
+	table := createRLSTableOwnedBy(t, ctx, root, ownerRole)
+
+	// servingRole is what the application connects as. NOINHERIT so it never
+	// passively holds ownerRole's rights — only an explicit SET ROLE reaches
+	// them, which is precisely the path under test.
+	servingRole, servingPassword := createRole(t, ctx, root,
+		"LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT")
+	if _, err := root.Exec(ctx, fmt.Sprintf("GRANT %s TO %s", ownerRole, servingRole)); err != nil {
+		t.Fatalf("GRANT %s TO %s: %v", ownerRole, servingRole, err)
+	}
+
+	cfg := Config{DatabaseURL: dsnWithCredentials(t, dsn, servingRole, servingPassword),
+		RedisURL: testRedisURL(), AppName: "role-safety-test"}
+	result, err := Run(ctx, cfg)
+	if result != nil {
+		Shutdown(ctx, result)
+	}
+	if err == nil {
+		t.Fatal("expected bootstrap.Run to reject a role that can assume an RLS-protected table's owner, got nil error")
+	}
+	if !strings.Contains(err.Error(), "can SET ROLE to") {
+		t.Errorf("expected error to report the SET ROLE escalation path, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), ownerRole) {
+		t.Errorf("expected error to name the owner role %q, got: %v", ownerRole, err)
+	}
+	if !strings.Contains(err.Error(), table) {
+		t.Errorf("expected error to name the offending table %q, got: %v", table, err)
+	}
+}
+
+// TestValidateServingRole_AcceptsServingRoleWhenMigrationRoleOwnsTables is the
+// positive counterpart to the two tests above: the whole point of the
+// ownership check is to force the two-role split, so it must not reject the
+// very configuration it is pushing operators towards. Every RLS-protected
+// table in TEST_DATABASE_URL is owned by the privileged migration role, and
+// the restricted serving role holds only DML grants on them.
+func TestValidateServingRole_AcceptsServingRoleWhenMigrationRoleOwnsTables(t *testing.T) {
+	ctx := context.Background()
+	dsn := testDBURL(t)
+	root := openRootPool(t, ctx, dsn)
+
+	// Confirm the premise rather than assuming it: the migration role really
+	// does own RLS-protected tables that the serving role will not own.
+	var ownedByRoot int
+	if err := root.QueryRow(ctx, `
+		SELECT count(*) FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r','p') AND c.relrowsecurity
+		  AND n.nspname = 'public'
+		  AND pg_get_userbyid(c.relowner) = current_user`).Scan(&ownedByRoot); err != nil {
+		t.Fatalf("count migration-role-owned RLS tables: %v", err)
+	}
+	if ownedByRoot == 0 {
+		t.Skip("TEST_DATABASE_URL's role owns no RLS-protected tables — nothing to separate from")
+	}
+
+	result, _, _, _ := setupRestrictedServingResult(t, ctx)
+	if result == nil {
+		t.Fatal("expected a serving result for a correctly separated restricted role")
+	}
+	t.Logf("accepted restricted serving role against %d RLS-protected tables owned by the migration role", ownedByRoot)
+}
+
+// TestValidateServingRole_RestrictedRoleCannotAlterRLSConfiguration proves the
+// claim the startup gate rests on: once ownership is correctly separated, the
+// serving role genuinely cannot reach RLS configuration. Without this, the
+// gate would be asserting a protection nobody had confirmed PostgreSQL
+// actually provides.
+func TestValidateServingRole_RestrictedRoleCannotAlterRLSConfiguration(t *testing.T) {
+	ctx := context.Background()
+	dsn := testDBURL(t)
+	root := openRootPool(t, ctx, dsn)
+
+	result, table, _, _ := setupRestrictedServingResult(t, ctx)
+
+	var servingRole string
+	if err := result.Pool.QueryRow(ctx, `SELECT current_user`).Scan(&servingRole); err != nil {
+		t.Fatalf("read current_user: %v", err)
+	}
+
+	attacks := []struct {
+		name string
+		sql  string
+	}{
+		{"disable RLS", fmt.Sprintf(`ALTER TABLE %s DISABLE ROW LEVEL SECURITY`, table)},
+		{"un-force RLS", fmt.Sprintf(`ALTER TABLE %s NO FORCE ROW LEVEL SECURITY`, table)},
+		{"drop the tenant policy", fmt.Sprintf(`DROP POLICY tenant_isolation ON %s`, table)},
+		{"add a permissive policy", fmt.Sprintf(`CREATE POLICY awo_test_open ON %s USING (true)`, table)},
+		{"take ownership", fmt.Sprintf(`ALTER TABLE %s OWNER TO %s`, table, servingRole)},
+	}
+	for _, a := range attacks {
+		if _, err := result.Pool.Exec(ctx, a.sql); err == nil {
+			t.Errorf("restricted serving role was allowed to %s — RLS configuration is not protected", a.name)
+		} else {
+			t.Logf("%s correctly denied: %v", a.name, err)
+		}
+	}
+
+	// Ground truth from the owner's own connection, not from the serving
+	// role's view: RLS must still be enabled, still forced, and still carry
+	// exactly its original policy.
+	var rls, forced bool
+	var policies int
+	if err := root.QueryRow(ctx, `
+		SELECT c.relrowsecurity, c.relforcerowsecurity,
+		       (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid)
+		FROM pg_class c WHERE c.relname = $1`, table).Scan(&rls, &forced, &policies); err != nil {
+		t.Fatalf("read RLS state for %q: %v", table, err)
+	}
+	if !rls || !forced {
+		t.Errorf("RLS state changed: relrowsecurity=%v relforcerowsecurity=%v (want true/true)", rls, forced)
+	}
+	if policies != 1 {
+		t.Errorf("policy count on %q = %d, want 1 (the original tenant_isolation policy)", table, policies)
+	}
+
+	var owner string
+	if err := root.QueryRow(ctx,
+		`SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = $1`, table).Scan(&owner); err != nil {
+		t.Fatalf("read owner for %q: %v", table, err)
+	}
+	if owner == servingRole {
+		t.Errorf("serving role %q became the owner of %q", servingRole, table)
+	}
+}
+
+// TestValidateServingRole_RestrictedRoleCannotEscapeOwnershipSeparation checks
+// the remaining escape routes out of the two-role split: granting itself into
+// the owner role, switching to it, or simply giving itself BYPASSRLS. If any
+// of these worked, the startup gate would be a one-time check the serving role
+// could step around at runtime.
+func TestValidateServingRole_RestrictedRoleCannotEscapeOwnershipSeparation(t *testing.T) {
+	ctx := context.Background()
+	dsn := testDBURL(t)
+	root := openRootPool(t, ctx, dsn)
+
+	result, table, _, _ := setupRestrictedServingResult(t, ctx)
+
+	var servingRole, ownerRole string
+	if err := result.Pool.QueryRow(ctx, `SELECT current_user`).Scan(&servingRole); err != nil {
+		t.Fatalf("read current_user: %v", err)
+	}
+	if err := root.QueryRow(ctx,
+		`SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = $1`, table).Scan(&ownerRole); err != nil {
+		t.Fatalf("read owner for %q: %v", table, err)
+	}
+	if ownerRole == servingRole {
+		t.Fatalf("test premise broken: serving role %q already owns %q", servingRole, table)
+	}
+
+	escapes := []struct {
+		name string
+		sql  string
+	}{
+		{"SET ROLE to the table owner", fmt.Sprintf(`SET ROLE %s`, ownerRole)},
+		{"grant itself membership in the owner role", fmt.Sprintf(`GRANT %s TO %s`, ownerRole, servingRole)},
+		{"grant itself BYPASSRLS", fmt.Sprintf(`ALTER ROLE %s BYPASSRLS`, servingRole)},
+		{"grant itself SUPERUSER", fmt.Sprintf(`ALTER ROLE %s SUPERUSER`, servingRole)},
+		{"create a new privileged role", `CREATE ROLE awo_test_escape_role BYPASSRLS`},
+	}
+	for _, e := range escapes {
+		if _, err := result.Pool.Exec(ctx, e.sql); err == nil {
+			t.Errorf("restricted serving role was allowed to %s — ownership separation is escapable", e.name)
+			// Undo anything that unexpectedly succeeded so later tests and the
+			// shared database are not left in a weakened state.
+			_, _ = root.Exec(ctx, fmt.Sprintf(`ALTER ROLE %s NOBYPASSRLS NOSUPERUSER`, servingRole))
+			_, _ = root.Exec(ctx, fmt.Sprintf(`REVOKE %s FROM %s`, ownerRole, servingRole))
+			_, _ = root.Exec(ctx, `DROP ROLE IF EXISTS awo_test_escape_role`)
+		} else {
+			t.Logf("%s correctly denied: %v", e.name, err)
+		}
+	}
+
+	// Re-run the gate against the same live connection: it must still pass,
+	// proving none of the attempts above left a residue that changes the
+	// verdict.
+	if err := validateServingRole(ctx, result.Pool); err != nil {
+		t.Errorf("serving role became unsafe after the escape attempts: %v", err)
 	}
 }

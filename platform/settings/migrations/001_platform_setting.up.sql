@@ -48,12 +48,14 @@ ALTER TABLE platform_setting FORCE ROW LEVEL SECURITY;
 -- bootstrap.validateServingRole) can read them but never write them.
 
 -- Read: the tenant's own rows, plus shared system-scope rows.
+DROP POLICY IF EXISTS tenant_read ON platform_setting;
 CREATE POLICY tenant_read ON platform_setting
     FOR SELECT
     USING (scope = 'system' OR scope_ref = current_tenant_id()::text);
 
 -- Write: the tenant's own rows only. Never system scope, and never a blank
 -- scope_ref (which would make the row visible to every tenant).
+DROP POLICY IF EXISTS tenant_write ON platform_setting;
 CREATE POLICY tenant_write ON platform_setting
     FOR ALL
     USING (scope <> 'system' AND scope_ref = current_tenant_id()::text)

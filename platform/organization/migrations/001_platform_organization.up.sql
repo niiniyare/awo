@@ -66,6 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_platform_organization_custom_fields
 -- Stage 2: org visibility is NOT enforced here. Application layer only.
 ALTER TABLE platform_organization ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_organization FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON platform_organization;
 CREATE POLICY tenant_isolation ON platform_organization
     USING (tenant_id = current_tenant_id());
 
@@ -92,6 +93,7 @@ CREATE INDEX IF NOT EXISTS idx_platform_org_type_tenant
 
 ALTER TABLE platform_org_type ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_org_type FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON platform_org_type;
 CREATE POLICY tenant_isolation ON platform_org_type
     USING (tenant_id = current_tenant_id());
 
@@ -125,6 +127,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_org_assignment_primary
 
 ALTER TABLE platform_org_assignment ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_org_assignment FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON platform_org_assignment;
 CREATE POLICY tenant_isolation ON platform_org_assignment
     USING (tenant_id = current_tenant_id());
 

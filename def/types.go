@@ -18,7 +18,8 @@ const (
 	// FieldTypeLongText maps to text. Free-form. No index. Use tsvector for FTS.
 	FieldTypeLongText FieldType = "long_text"
 
-	// FieldTypeInt maps to bigint. Use for counts, quantities, sequences.
+	// FieldTypeInt maps to bigint by default, or to integer when
+	// [FieldDef.IntWidth] is 32. Use for counts, quantities, sequences.
 	// Never use for money.
 	FieldTypeInt FieldType = "int"
 

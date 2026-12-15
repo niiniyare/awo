@@ -3,6 +3,7 @@ package dbschema
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -251,8 +252,8 @@ func diffColumns(d *Diff, want, have *Table, opts DiffOptions) {
 				Severity: SeverityDestructive,
 				Table:    want.Name,
 				Object:   wc.Name,
-				Detail: fmt.Sprintf("column %q type differs: metadata %s, database %s — "+
-					"a type change rewrites the column and can fail or truncate", wc.Name, wc.Type, hc.Type),
+				Detail: fmt.Sprintf("column %q type differs: metadata %s, database %s — %s",
+					wc.Name, wc.Type, hc.Type, typeChangeRisk(hc.Type, wc.Type)),
 			})
 		}
 		if wc.NotNull && !hc.NotNull {
@@ -688,4 +689,76 @@ func (d *Diff) Summary() string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// numericWidenings lists the type changes that cannot lose a value: every
+// existing value of the first type is representable in the second.
+var numericWidenings = map[string]map[string]bool{
+	"smallint": {"integer": true, "bigint": true, "numeric": true},
+	"integer":  {"bigint": true, "numeric": true},
+	"real":     {"double precision": true},
+}
+
+// typeChangeRisk describes what applying a type change would actually do,
+// because "rewrites the column and can fail or truncate" is true of some type
+// changes and false of others, and an operator reading a destructive-change
+// list needs to know which one this is.
+//
+// Both directions stay DESTRUCTIVE in the diff — every one of them takes an
+// ACCESS EXCLUSIVE lock and rewrites the table, which is not something a
+// generator should do on anyone's behalf. What changes is the warning.
+func typeChangeRisk(from, to string) string {
+	fromBase, toBase := typeBase(from), typeBase(to)
+
+	if numericWidenings[fromBase][toBase] {
+		return "a widening: no existing value can be lost, but the change rewrites the " +
+			"table under an ACCESS EXCLUSIVE lock"
+	}
+	if numericWidenings[toBase][fromBase] {
+		return "a NARROWING: any existing value outside the smaller type's range makes the " +
+			"change fail, and the whole table is rewritten under an ACCESS EXCLUSIVE lock. " +
+			"Check the data before deciding"
+	}
+
+	// varchar(n): compare the declared lengths.
+	if fromBase == "varchar" && toBase == "varchar" {
+		fromLen, fromOK := typeLength(from)
+		toLen, toOK := typeLength(to)
+		switch {
+		case fromOK && toOK && toLen > fromLen:
+			return fmt.Sprintf("a widening from %d to %d characters: no existing value can be "+
+				"lost, but the change rewrites the table", fromLen, toLen)
+		case fromOK && toOK && toLen < fromLen:
+			return fmt.Sprintf("a NARROWING from %d to %d characters: any existing value longer "+
+				"than %d characters makes the change fail. Check the data before deciding",
+				fromLen, toLen, toLen)
+		}
+	}
+
+	return "a type change: it rewrites the column and can fail or truncate"
+}
+
+// typeBase strips a type modifier: "varchar(20)" → "varchar".
+func typeBase(t string) string {
+	if i := strings.IndexByte(t, '('); i > 0 {
+		return t[:i]
+	}
+	return t
+}
+
+// typeLength extracts the first modifier of a type: "varchar(20)" → 20.
+func typeLength(t string) (int, bool) {
+	open := strings.IndexByte(t, '(')
+	if open < 0 || !strings.HasSuffix(t, ")") {
+		return 0, false
+	}
+	inner := t[open+1 : len(t)-1]
+	if i := strings.IndexByte(inner, ','); i >= 0 {
+		inner = inner[:i]
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(inner))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }

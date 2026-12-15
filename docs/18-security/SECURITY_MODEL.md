@@ -48,11 +48,36 @@ ALTER TABLE t FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON t USING (tenant_id = current_tenant_id());
 ```
 
-`current_tenant_id()` reads `app.current_tenant_id` — a transaction-local GUC variable set by the `set_tenant_context()` stored procedure. The procedure validates tenant existence and `status = 'ACTIVE'` before setting the GUC.
+`current_tenant_id()` reads `awo.tenant_id` — a transaction-local GUC set by the `set_tenant_context()` stored procedure (`migration/bootstrap/002_utilities.up.sql`). The procedure validates tenant existence and `status = 'ACTIVE'` before setting the GUC. Because `set_config` is called with `is_local = true`, the context lives only for the duration of the surrounding transaction: the call that sets it and every query relying on it must share one transaction (or one pinned connection), which is why `contrib/pgx` sets it inside `WithTx`.
 
 PgBouncer MUST run in transaction mode so the GUC resets on every transaction boundary, preventing cross-request tenant context leakage.
 
-**The server enforces, at startup, that its connecting role cannot bypass RLS.** `bootstrap.validateServingRole` queries `pg_roles`/`pg_has_role(current_user, ..., 'MEMBER')` for `rolsuper`, `rolbypassrls`, and `rolcreaterole` — covering the connecting role itself and any role it is a member of and could therefore `SET ROLE` to, not just its own attributes — and refuses to start if any are found, closing the connection and logging exactly which role and attribute made it unsafe. This is an enforced startup check (`bootstrap/bootstrap.go`), not a convention operators are trusted to follow; see `README.md`'s "Database roles: migration vs. serving" section for how to create a compliant role. (Before this check existed, nothing prevented an operator from pointing `DATABASE_URL` at a superuser role, which silently and completely defeats RLS — see `docs/00-overview/TECHNICAL_FINDINGS_AND_FUTURE_IMPROVEMENTS.md` §B.8 for the incident that led to this fix.)
+### 3.1 Enforced startup gate on the serving role
+
+**The server enforces, at startup, that its connecting role cannot defeat tenant isolation.** `bootstrap.validateServingRole` (`bootstrap/bootstrap.go`) runs immediately after the connection pool opens — before Redis, before the entity registry, before any route is registered. On failure it closes the pool and returns a bootstrap error, so the process exits non-zero without ever listening. This is an enforced check, not a convention operators are trusted to follow.
+
+It rejects two independent classes of unsafe configuration, reporting **all** findings at once:
+
+1. **Unsafe role attributes.** `pg_roles` is queried for `rolsuper`, `rolbypassrls` and `rolcreaterole`. `SUPERUSER` and `BYPASSRLS` bypass RLS outright; `CREATEROLE` is rejected alongside them as least-privilege defense-in-depth, since a role that can create and alter roles can grant itself more.
+2. **Ownership of RLS-protected tables.** `pg_class` is queried for tables with `relrowsecurity` whose owner this connection could act as. Tables are identified from the catalog, never from a hardcoded list, so any table a future migration adds is covered automatically.
+
+Both classes are evaluated for the connecting role **and** for every role it could `SET ROLE` to, via `pg_has_role(current_user, ..., 'MEMBER')`.
+
+**Why `'MEMBER'` and not PostgreSQL 16's `'SET'`.** `'SET'` would most precisely answer "can this role actually assume that one", but it does not exist before PostgreSQL 16 and this project's ratified floor is PostgreSQL 15 (`docs/00-overview/ARCH_OVERVIEW.md`), so querying it would make the gate itself error on a supported server. `'MEMBER'` is a strict superset — verified empirically against PostgreSQL 18.7, a membership granted `WITH SET FALSE, INHERIT FALSE` reports `MEMBER = true` while both `SET` and `USAGE` report `false`, and that role genuinely cannot `SET ROLE` to the target. So `'MEMBER'` cannot miss a real escalation path on any supported version. The cost is that it is deliberately stricter than necessary: it also rejects a locked-down `WITH SET FALSE` membership that posed no real risk. For a fail-closed gate guarding tenant isolation, that is the correct direction to err in.
+
+### 3.2 What RLS protects against, and what it does not
+
+RLS, as configured above, confines every ordinary query on a tenant-scoped table to rows matching the current tenant context, and fails closed when no context is set (`current_tenant_id()` returns NULL, so `tenant_id = NULL` matches nothing).
+
+It does not constrain:
+
+- **Superusers** — RLS is skipped entirely. `FORCE ROW LEVEL SECURITY` has no effect on them.
+- **`BYPASSRLS` roles** — same, by design of the attribute.
+- **Table owners** — this is the one most easily mistaken for safe. `FORCE ROW LEVEL SECURITY` *does* subject an owner to the policies during ordinary queries, which is exactly why ownership looks harmless. But an owner can `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`, `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`, `DROP POLICY`, or `CREATE POLICY ... USING (true)` — and then read every tenant's rows. Ownership is therefore a latent one-statement bypass, not a constrained privilege.
+
+**This is why schema ownership must stay with the migration role.** The migration role owns and manages every application object; the serving role receives only runtime DML privileges and owns nothing. That separation is what makes the serving role's restrictions durable rather than advisory, and it is verified in both directions by `bootstrap/role_safety_pg_test.go`: a restricted role that owns a protected table (or can assume its owner) is rejected, while a restricted role holding only DML grants on migration-role-owned tables is accepted — and is proven unable to disable RLS, drop or add policies, take ownership, `SET ROLE` to the owner, or grant itself `BYPASSRLS`.
+
+**Where the exact role setup lives:** `README.md`, section "Database roles: migration vs. serving" — including the least-privilege grant set and a table mapping each startup-error line to its fix. (Before this check existed, nothing prevented an operator from pointing `DATABASE_URL` at a superuser role, which silently and completely defeats RLS — see `docs/00-overview/TECHNICAL_FINDINGS_AND_FUTURE_IMPROVEMENTS.md` §B.8 for the incident that led to this fix.)
 
 **What this check does NOT cover.** It guarantees the serving role cannot *bypass* RLS. It does not make every table RLS-protected, and a table with RLS switched off needs no bypass at all. Four table families deliberately carry a `tenant_id` column with no RLS — `events_outbox`, `casbin_rule`, `awo_naming_series`, and `platform_audit_log` (the last by ADR-018, Frozen). For those, **application code is the enforcement boundary**, and `docs/audit/TECHNICAL_DEBT.md` P1-5 records the per-table verdict rather than assuming the arrangement is safe. One of them was not: the audit-history read path had no tenant filter at all and disclosed other tenants' row snapshots until it was fixed (P0-A). Treat "the serving role cannot bypass RLS" as one layer, not as a tenant-isolation guarantee on its own.
 

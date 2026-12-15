@@ -78,6 +78,9 @@ var FlagDefinition = def.SystemDefinition{
 			Type:    def.FieldTypeInt,
 			Label:   "Rollout %",
 			Default: func() any { return 0 },
+			// The applied column is INTEGER, and the 0..100 bound above makes 64 bits
+			// meaningless.
+			IntWidth: 32,
 		},
 	},
 

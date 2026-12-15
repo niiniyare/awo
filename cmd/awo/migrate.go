@@ -31,6 +31,14 @@ import (
 	// platform/tenant's org_unit/branch are deliberately NOT registered.
 	_ "awo.so/awo/events/outbox/migrations"
 	_ "awo.so/awo/examples/expense/migrations"
+	// platform schema backfill — MUST stay registered. golang-migrate keeps a
+	// single version watermark, not a ledger, and applies only versions above
+	// it, so the settings/flags/metadata/registry/organization migrations
+	// (versions 21001-26002) are silently skipped on any database whose
+	// watermark is already 40002. This source re-applies them at version
+	// 50001, above every pre-existing watermark. It is a no-op on a fresh
+	// install. See migration/backfill for the idempotency audit.
+	_ "awo.so/awo/migration/backfill"
 	_ "awo.so/awo/migration/bootstrap"
 	_ "awo.so/awo/platform/audit/migrations"
 	_ "awo.so/awo/platform/flags/migrations"

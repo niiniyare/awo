@@ -106,6 +106,10 @@ var CustomFieldDefinition = def.SystemDefinition{
 			Required: true,
 			// Database-level default, as applied.
 			DefaultSQL: "0",
+			// The applied column is INTEGER, and a display ordinal has no use for 64
+			// bits. Declaring the width is what makes metadata describe the real
+			// column instead of carrying an unexplained difference.
+			IntWidth: 32,
 		},
 	},
 

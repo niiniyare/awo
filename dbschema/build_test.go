@@ -720,3 +720,57 @@ func TestBuildTable_DynamicLinkWithoutTargetsIsAnError(t *testing.T) {
 		t.Errorf("the error must say what is missing, got %v", err)
 	}
 }
+
+// ── integer width ────────────────────────────────────────────────────────────
+//
+// FieldTypeInt mapped unconditionally to bigint until Sprint 3.1, which left
+// three deployed INTEGER columns as unexplained differences between metadata
+// and the applied schema. These pin the mapping in both directions and the
+// default that must not change.
+
+func TestBuildTable_IntWidth(t *testing.T) {
+	cases := []struct {
+		name  string
+		width int
+		want  string
+	}{
+		{"default is 64-bit", 0, "bigint"},
+		{"explicit 64", 64, "bigint"},
+		{"explicit 32", 32, "integer"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := tableFor(t, entity(def.FieldDef{
+				Name: "n", Type: def.FieldTypeInt, IntWidth: tc.width,
+			}))
+			if got := column(t, tbl, "n").Type; got != tc.want {
+				t.Errorf("IntWidth %d must emit %s, got %s", tc.width, tc.want, got)
+			}
+		})
+	}
+}
+
+// The default is load-bearing: bigint is right for anything counting money,
+// rows or sequence positions, and flipping it would turn every undeclared
+// integer field into a silent narrowing migration.
+func TestBuildTable_IntWidthDefaultIsBigint(t *testing.T) {
+	tbl := tableFor(t, entity(def.FieldDef{Name: "n", Type: def.FieldTypeInt}))
+	if got := column(t, tbl, "n").Type; got != "bigint" {
+		t.Fatalf("an undeclared integer width must stay bigint, got %s — changing this "+
+			"default silently narrows every existing integer column", got)
+	}
+}
+
+// integer and bigint must not normalise to the same type, or the comparison
+// that found the three original differences would have reported nothing.
+func TestCanonicalType_IntegerAndBigintAreDistinct(t *testing.T) {
+	if CanonicalType("integer") == CanonicalType("bigint") {
+		t.Fatal("integer and bigint must compare as different types")
+	}
+	if CanonicalType("int4") != CanonicalType("integer") {
+		t.Error("int4 is integer")
+	}
+	if CanonicalType("int8") != CanonicalType("bigint") {
+		t.Error("int8 is bigint")
+	}
+}

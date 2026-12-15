@@ -538,6 +538,11 @@ func columnType(es *compiler.EntitySchema, f def.FieldDef) (string, error) {
 	case def.FieldTypeLongText:
 		return CanonicalType("text"), nil
 	case def.FieldTypeInt:
+		// Width comes from metadata; 0 means 64. registry.BuildFrom has
+		// already refused anything else, so there is no third case to guess at.
+		if f.IntWidth == 32 {
+			return CanonicalType("integer"), nil
+		}
 		return CanonicalType("bigint"), nil
 	case def.FieldTypeFloat:
 		return CanonicalType("double precision"), nil

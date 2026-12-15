@@ -1,0 +1,17 @@
+-- Backfill rollback: intentionally a no-op.
+--
+-- This step asserts that the five platform modules' schemas exist; it does not
+-- own them. Each object below was declared by, and belongs to, the module that
+-- created it (settings 21001, flags 22001-22002, metadata 23001-23002,
+-- registry 24001-24002, organization 26001-26002), and each of those
+-- migrations has its own down migration that drops what it created.
+--
+-- Dropping those tables here would be wrong twice over: it would destroy
+-- schema this step does not own while the owning migrations are still
+-- recorded as applied, and on the way back down `migrate` would then run each
+-- module's own down migration against tables that no longer exist.
+--
+-- So rolling back past version 50001 simply stops asserting the invariant and
+-- leaves the schema to its owners. Continuing downward past 26002, 24002,
+-- 23002, 22002 and 21001 is what actually removes these tables.
+SELECT 1 WHERE false;

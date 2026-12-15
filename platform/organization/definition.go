@@ -111,6 +111,9 @@ var Definition = def.SystemDefinition{
 			// without changing the database.
 			Min:       func() *float64 { v := 0.0; return &v }(),
 			CheckName: "platform_organization_depth_nonneg",
+			// The applied column is INTEGER. A tree depth bounded by the hierarchy
+			// itself has no use for 64 bits.
+			IntWidth: 32,
 		},
 		{
 			Name:    "active",
@@ -224,6 +227,10 @@ var OrgTypeDefinition = def.SystemDefinition{
 			Required: true,
 			// Database-level default, as applied.
 			DefaultSQL: "0",
+			// The applied column is INTEGER, and a display ordinal has no use for 64
+			// bits. Declaring the width is what makes metadata describe the real
+			// column instead of carrying an unexplained difference.
+			IntWidth: 32,
 		},
 		{
 			Name:    "active",

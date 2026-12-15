@@ -36,21 +36,60 @@ gofmt -l .   # must print nothing
 Awo needs **two different PostgreSQL roles**, never one:
 
 - **A migration role** — runs `cmd/migrate`/`awo migrate` against the database. May be a superuser or the database owner; it only ever runs DDL, never serves tenant traffic.
-- **A restricted serving role** — runs `cmd/server`/`awo serve`. **Must not be a superuser, `BYPASSRLS`, or `CREATEROLE`** — any of those bypasses Row Level Security entirely, and `FORCE ROW LEVEL SECURITY` cannot stop it (this is PostgreSQL behavior, not an Awo limitation). The server enforces this at startup: if `DATABASE_URL` resolves to a role that can bypass RLS — directly, or via any role membership it could `SET ROLE` to — it refuses to start and logs exactly which role and which attribute made it unsafe, rather than serving requests with tenant isolation silently defeated.
+- **A restricted serving role** — runs `cmd/server`/`awo serve`. It **must not** be a superuser, `BYPASSRLS` or `CREATEROLE`, and it **must not own any RLS-protected table**. Each of those defeats Row Level Security, and `FORCE ROW LEVEL SECURITY` stops none of them (this is PostgreSQL behavior, not an Awo limitation): it does not apply to superusers or `BYPASSRLS` roles at all, and against a table *owner* it constrains only ordinary queries while leaving that owner free to `DISABLE ROW LEVEL SECURITY`, `DROP POLICY`, or add a permissive policy of its own.
+
+The server enforces all of this at startup (`bootstrap.validateServingRole`, run immediately after the connection pool opens and before anything else). If `DATABASE_URL` resolves to a role that holds an unsafe attribute, owns an RLS-protected table, or can `SET ROLE` to any role that does, it refuses to start and reports every offending role, attribute and table — rather than serving requests with tenant isolation silently defeated.
+
+> **Why ownership matters as much as the attributes.** Keeping schema ownership with the migration role is not tidiness; it is the thing that makes the serving role's restrictions stick. A serving role that owned its tables could re-enable its own access with one `ALTER TABLE`, which is why the startup check treats ownership as disqualifying on its own.
 
 Create the serving role once per database, after running migrations with the privileged role:
 
 ```sql
 -- Run as the migration role, after `awo migrate up` has created the schema.
-CREATE ROLE awo_serve LOGIN PASSWORD '<a-real-secret>' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO awo_serve;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO awo_serve;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO awo_serve;
--- So tables/functions added by future migrations are covered automatically:
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO awo_serve;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO awo_serve;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO awo_serve;
+-- Replace `admin` below with your actual migration role if it differs — the
+-- ALTER DEFAULT PRIVILEGES statements must name the role that will CREATE
+-- future objects, or they silently cover nothing.
+
+CREATE ROLE awo_serve LOGIN PASSWORD '<a-real-secret>'
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+
+-- Reach the schema, but never create objects in it (so it can never come to
+-- own one). PostgreSQL 15+ already revokes CREATE on public from PUBLIC;
+-- these are explicit so the posture does not depend on the server version.
+GRANT USAGE ON SCHEMA public TO awo_serve;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM awo_serve;
+
+-- Row-level DML only. Deliberately NOT "ALL PRIVILEGES": that would also
+-- grant TRUNCATE (bulk deletion no RLS policy can see), REFERENCES and
+-- TRIGGER, none of which the application uses.
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO awo_serve;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO awo_serve;
+
+-- Awo's own four functions, named one by one. Deliberately NOT
+-- "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public": on a migrated database
+-- that schema holds ~294 functions, of which only these four are Awo's — the
+-- rest belong to extensions (pgcrypto, uuid-ossp, pg_trgm, btree_gist).
+-- current_tenant_id() is the only SECURITY DEFINER function Awo ships; it
+-- reads one GUC and touches no table, which is why granting it is safe.
+GRANT EXECUTE ON FUNCTION current_tenant_id() TO awo_serve;
+GRANT EXECUTE ON FUNCTION set_tenant_context(uuid) TO awo_serve;
+GRANT EXECUTE ON FUNCTION set_updated_at() TO awo_serve;
+GRANT EXECUTE ON FUNCTION next_naming_series(varchar, uuid, integer) TO awo_serve;
+
+-- Tables and sequences added by future migrations, covered automatically.
+-- Note FOR ROLE admin: default privileges apply to objects created by the
+-- named role, so this must be the migration role.
+ALTER DEFAULT PRIVILEGES FOR ROLE admin IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO awo_serve;
+ALTER DEFAULT PRIVILEGES FOR ROLE admin IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO awo_serve;
+-- There is deliberately no default EXECUTE grant on FUNCTIONS: a future
+-- SECURITY DEFINER function would otherwise be handed to the serving role
+-- automatically. Grant new functions explicitly, after reviewing them.
 ```
+
+Do not grant `awo_serve` membership in the migration role. Membership is an escalation path the startup check rejects outright, because it would let the serving connection `SET ROLE` to the schema owner.
 
 Then use **different `DATABASE_URL` values for different invocations** — the privileged role when running migrations, the restricted role when running the server:
 
@@ -65,6 +104,30 @@ DATABASE_URL="postgres://awo_serve:<a-real-secret>@localhost:5432/awo?sslmode=di
 If you point `cmd/server`/`awo serve` at the migration role by mistake, it will not start — the startup check (`bootstrap.validateServingRole`) catches it and tells you why.
 
 The serving role needs `SELECT` on `iam_role_permissions`; the grants above cover it. **If it cannot read that table, the server refuses to start** rather than serving unauthenticated requests. Both supported entrypoints (`awo serve` and `cmd/server`) fail closed on any security-initialization failure — a missing RBAC mapping, an unbuildable authorization evaluator, or absent authentication or tenant resolution.
+
+### Diagnosing an unsafe-role startup error
+
+If the server exits immediately with `bootstrap: postgres role safety: the configured serving role can defeat tenant isolation`, the message lists every problem it found. Each line maps to one fix:
+
+| Reported problem | What it means | Fix |
+|---|---|---|
+| `the connecting role "x" has SUPERUSER` / `BYPASSRLS` | `DATABASE_URL` points at a privileged role — most often the migration role. | Point the server at the restricted serving role. |
+| `the connecting role "x" has CREATEROLE` | The role can create or alter roles, and so can grant itself more. | `ALTER ROLE x NOCREATEROLE;` |
+| `the connecting role can SET ROLE to "y", which has ...` | `x` is not itself unsafe, but is a member of a role that is. | `REVOKE y FROM x;` |
+| `the connecting role "x" owns N RLS-protected table(s)` | The serving role owns application tables and can rewrite their RLS. | Transfer them to the migration role: `ALTER TABLE <t> OWNER TO admin;` (or re-run migrations as the migration role against a fresh database). |
+| `the connecting role can SET ROLE to "y", which owns N RLS-protected table(s)` | `x` can become the schema owner. | `REVOKE y FROM x;` |
+
+Two things this error is **not**:
+
+- It is not a missing-grant error. Insufficient privileges surface later, as PostgreSQL `permission denied` errors on specific objects, not as this check.
+- It is not advisory. There is no flag to bypass it; the only resolution is a correctly restricted role. Verify yours with:
+
+```sql
+SELECT rolname, rolsuper, rolbypassrls, rolcreaterole FROM pg_roles WHERE rolname = current_user;
+SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relkind IN ('r','p') AND c.relrowsecurity
+   AND pg_has_role(current_user, c.relowner, 'MEMBER');  -- must be 0
+```
 
 ### Running without authentication (local sandboxes only)
 

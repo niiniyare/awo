@@ -525,3 +525,76 @@ func TestCreateTableSQL_OptionValuesAreEscaped(t *testing.T) {
 		t.Error("a literal with an apostrophe must be escaped in the emitted DDL")
 	}
 }
+
+// ── type-change risk ─────────────────────────────────────────────────────────
+//
+// Every type change stays DESTRUCTIVE: each one takes an ACCESS EXCLUSIVE lock
+// and rewrites the table, which is not something a generator should do on
+// anyone's behalf. What the operator needs to know is whether applying it can
+// *lose* anything, and that differs by direction.
+
+func typeChangeDetail(t *testing.T, from, to string) string {
+	t.Helper()
+	mk := func(typ string) *Schema {
+		return &Schema{Tables: []*Table{{
+			Name: "t", PrimaryKey: []string{ColID},
+			Columns: []Column{col("id", "uuid"), {Name: "n", Type: CanonicalType(typ)}},
+		}}}
+	}
+	d := Compare(mk(to), mk(from), DiffOptions{})
+	for _, c := range d.Changes {
+		if c.Kind == ChangeAlterColumnType {
+			if c.Severity != SeverityDestructive {
+				t.Errorf("a type change must stay destructive, got %s", c.Severity)
+			}
+			if c.SQL != "" {
+				t.Error("a destructive change must carry no generated SQL")
+			}
+			return c.Detail
+		}
+	}
+	t.Fatalf("expected a type change from %s to %s", from, to)
+	return ""
+}
+
+func TestCompare_WideningIsReportedAsSafeForData(t *testing.T) {
+	for _, tc := range []struct{ from, to string }{
+		{"integer", "bigint"},
+		{"smallint", "integer"},
+		{"character varying(20)", "character varying(100)"},
+	} {
+		detail := typeChangeDetail(t, tc.from, tc.to)
+		if !strings.Contains(detail, "widening") {
+			t.Errorf("%s → %s is a widening; the detail must say so, got %q", tc.from, tc.to, detail)
+		}
+		if strings.Contains(detail, "NARROWING") {
+			t.Errorf("%s → %s is not a narrowing, got %q", tc.from, tc.to, detail)
+		}
+	}
+}
+
+// The case the brief calls out: "avoid silently narrowing existing columns".
+// The generator cannot refuse to *report* a narrowing — metadata may genuinely
+// have changed — but it must never present one as routine.
+func TestCompare_NarrowingIsReportedAsDataRisk(t *testing.T) {
+	for _, tc := range []struct{ from, to string }{
+		{"bigint", "integer"},
+		{"integer", "smallint"},
+		{"character varying(100)", "character varying(20)"},
+	} {
+		detail := typeChangeDetail(t, tc.from, tc.to)
+		if !strings.Contains(detail, "NARROWING") {
+			t.Errorf("%s → %s is a narrowing and must be named as one, got %q", tc.from, tc.to, detail)
+		}
+		if !strings.Contains(detail, "Check the data") {
+			t.Errorf("a narrowing must tell the operator to check the data first, got %q", detail)
+		}
+	}
+}
+
+func TestCompare_UnrelatedTypeChangeStaysGeneric(t *testing.T) {
+	detail := typeChangeDetail(t, "text", "uuid")
+	if strings.Contains(detail, "widening") || strings.Contains(detail, "NARROWING") {
+		t.Errorf("text → uuid is neither; the detail must not claim either, got %q", detail)
+	}
+}
