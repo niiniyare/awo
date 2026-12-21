@@ -1,9 +1,17 @@
 # Sprint 3.1 Verification Report — Populated-Migration Trigger and Tenant-Isolation Failures
 
-**Executed:** 2026-12-14
-**Branch:** `main` — **HEAD:** `3e0745c` ("MVP Sprints 2 and 3: SDUI completeness and generator-authoritative schema")
-**Environment:** PostgreSQL 18.7, Redis 6379, Go 1.27.5
-**Git state:** nothing committed, pushed, reset, stashed or discarded. All pre-existing user changes preserved.
+**Originally executed:** 2026-12-14 — **against HEAD `3e0745c`**, working tree dirty, nothing committed.
+**Independently re-verified:** 2026-12-21 — **against HEAD `dd5b1dd`**, working tree clean. See **§13**.
+**Branch:** `main`
+**Environment:** PostgreSQL 18.7, Redis 6379, Go 1.27.5 (`android/arm64`)
+**Git state (2026-12-14 session):** nothing committed, pushed, reset, stashed or discarded.
+**Git state (2026-12-21 session):** nothing committed, pushed, reset, stashed or discarded. No product code changed.
+
+> **Status note.** §§1–12 are the 2026-12-14 record and are preserved verbatim, including
+> their then-accurate claim that nothing had been committed. That claim is **now stale**: the
+> work described below was subsequently committed *and pushed* as `dd5b1dd`. §13 records the
+> 2026-12-21 independent re-verification, which re-executed every gate from scratch rather
+> than trusting this report. **Where §§1–12 and §13 disagree, §13 is authoritative.**
 
 ---
 
@@ -348,3 +356,323 @@ No browser can be run here, and this is a hard environmental limit rather than a
 | `go test ./... -count=1 -p 2` | **PASS** — every package `ok`, zero failures (incl. `cmd/migrate 69.572s`, `migration/backfill`, `bootstrap`, `contrib/pgx`, `api/router`, `api/service`) |
 
 **One infrastructure incident, recorded for honesty:** an earlier attempt at the full suite aborted when the PostgreSQL **postmaster was OOM-killed** mid-run (`terminating connection due to unexpected postmaster exit`, SQLSTATE 57P01; the host had ~134 MB free with 3.6 GB swap in use). Every downstream failure in that run was `connection refused`, not a code defect. Postgres was restarted, the test database re-verified intact (31 tables), and the suite re-run to completion — green, as above. This is a device memory limit, not a repository problem.
+
+## 13. Independent re-verification — 2026-12-21
+
+A new session re-executed every Sprint 3.1 gate **without trusting §§1–12**. The repository
+was inspected first, then every claim re-run against live PostgreSQL. Nothing was committed,
+pushed, reset, stashed or discarded, and **no product code was changed**.
+
+### 13.1 Current repository baseline
+
+| Item | Value |
+|---|---|
+| Branch | `main` |
+| HEAD | `dd5b1dd0d7347987d421694a562d835d3aa8b72a` — "Phase 0 RLS role safety, migration completeness, and Sprint 3.1 verification" |
+| `git status --short` | **empty — working tree clean** |
+| `git stash list` | empty |
+| Untracked (`--untracked-files=all`) | none |
+| `git diff HEAD` | empty |
+| Remote | `origin` → `github.com/niiniyare/awo.git`; **`origin/main` == `dd5b1dd`** |
+| Other branches | `chore/bump-web-deps` (`a8b68a0`), `mvp-sprint-2-3-sdui-and-generator-authoritative-schema` (`3e0745c`) |
+
+### 13.2 Discrepancies against the handover
+
+| # | Handover / §§1–12 claim | Actual state | Severity |
+|---|---|---|---|
+| 1 | "No commits or pushes. HEAD was `3e0745c`." | **False as of now.** HEAD is `dd5b1dd`, one commit ahead, authored `abdirahman <abdirahman3878@gmail.com>` on 2026-12-15 10:23 +0300. | **Material** — the handover's premise |
+| 2 | Implicit: the work is uncommitted and unpublished | **Also pushed.** `origin/main` == `dd5b1dd`. The stop condition "do not commit or push" was satisfied *by the 2026-12-14 session*; a later session committed and pushed. | **Material** |
+| 3 | Sprint 3.1 Task 2 (Dynamic Link integrity/concurrency) framed as "the next implementation task" | **Already implemented** in `dd5b1dd`: `cmd/migrate/dynamic_link_integrity_pg_test.go` (911 lines, 7 top-level tests). | Scope — Task 2 became re-verification, not implementation |
+| 4 | Working tree carries uncommitted Sprint-3 work to preserve (§2) | Tree is clean; that work is now inside `dd5b1dd`. **Nothing was at risk of being overwritten.** | Informational |
+| 5 | §8.2 case 15 cites only repository-vs-database consistency | The brief's case 16 ("**API** and repository behavior consistency") *is* separately covered at the HTTP layer — see §13.5. The report under-cited its own coverage. | Report completeness only |
+
+`dd5b1dd` changed 40 files (+5687 / −92). Nothing in the tree postdates it.
+
+### 13.3 Dynamic Link — independently re-executed
+
+```
+go test ./cmd/migrate/ -run 'TestDynamicLink' -count=1 -v
+```
+**PASS** — `ok awo.so/awo/cmd/migrate 14.775s`, exit 0. All 7 top-level tests and every subtest green.
+Every run logged `restricted pool connected as "awo_app" (superuser=false bypassrls=false owns_table=false)`,
+so each visibility claim was made through a role RLS genuinely applies to.
+
+**Flake check:** `go test ./cmd/migrate/ -run 'TestDynamicLink' -count=3` → **PASS**, `ok 39.152s`, exit 0. No flakes.
+
+**The orphan window reproduced, not merely re-read.** The characterisation in §8.3 is confirmed by
+live evidence from this session:
+
+```
+CHARACTERISED (answers the brief directly): a target deleted after validation but before
+commit DOES leave an orphaned polymorphic reference. business_popcheck
+366f93db-c4db-47e0-950d-6d13aa3d833e references deleted iam_user
+755c89a4-6ccc-4468-8fef-bb099ee1e8bb.
+```
+
+**Root-cause claims verified in product code, not taken on trust:**
+
+- `contrib/pgx/link_references.go:173` — `visibleIDs` issues
+  `SELECT "id" FROM "%s" WHERE "id" = ANY($1)` with **no `FOR KEY SHARE`**. Confirmed: the probe
+  takes no row lock, so a concurrent `DELETE` does not block. The §8.3 diagnosis is accurate.
+  **→ SUPERSEDED (see §14).** Accurate as observed on 2026-12-21 against `dd5b1dd`; the P1 work
+  has since added the lock, so this sentence no longer describes the current code.
+- `contrib/pgx/repo.go:568` — `Delete` is a bare `DELETE FROM "%s" WHERE "id" = $1` with **no
+  reverse-reference guard**. Confirmed. **Still true** — a reverse-reference guard is the
+  `RestrictAlways` work, outside P1.
+
+**Concurrency tests are genuine, not mocked.** `TestDynamicLink_ConcurrentCreateAndTargetDelete_PG`
+(`cmd/migrate/dynamic_link_integrity_pg_test.go:544`) uses two real transactions on two genuinely
+separate pooled connections, sequenced by Go channels (`validated` / `deleted`) so the interleaving
+is **deterministic rather than a timing race**. The brief's "do not use mocks as a substitute"
+requirement is met.
+
+**Tenant isolation re-confirmed under concurrency** — both concurrency tests re-assert the boundary
+against ground truth afterwards: `tenant scope intact: A sees 4/4, B sees 1/1`.
+**No tenant-isolation regression. Stop condition not triggered.**
+
+**One observation on test design (not a defect).** `TestDynamicLink_ConcurrentCreateAndTargetDelete_PG`
+branches over three outcomes and `t.Logf`s whichever occurs; only the "delete refused but create also
+failed" combination is an error. It therefore **documents** the orphan window rather than **asserting**
+it, and would not fail if the behaviour later changed. That is appropriate for a characterisation
+test, but it means closing the window later will need its own assertion.
+
+### 13.4 Populated migration, triggers, tenant isolation, parity, upgrade path
+
+All re-executed this session:
+
+| Command | Result |
+|---|---|
+| `go test ./cmd/migrate/ -run 'TestPopulatedMigration' -count=1 -v` | **PASS** — 15 top-level tests, exit 0, `ok 17.973s` |
+| `go test ./cmd/migrate/ -run 'TestSchemaParity\|TestUpgradePath' -count=1 -v` | **PASS** — 6 tests, exit 0, `ok 7.257s` |
+| `go test ./dbschema/ ./registry/ -count=1` | **PASS** — `ok dbschema 0.035s`, `ok registry 0.022s`, exit 0 |
+| `go test ./bootstrap/ -run 'TestRoleSafety' -count=1 -v` | **PASS** — 2/2, exit 0 |
+
+Key evidence reproduced verbatim:
+
+- `schema parity verified across 14 entity tables; 0 accepted difference(s)` — the integer-width
+  work really did eliminate the previously accepted differences.
+- `upgrade path verified: an existing database reaches the same schema as a clean install`
+- **`fresh and upgraded schemas match across 1083 fingerprint entries`** — the handover asked for this
+  number to be independently confirmed. **Confirmed: 1083.**
+- `verified RLS enabled + forced + policied on 13 tenant-scoped entity tables`
+- `every one of the 32 migrated tables is either a declared entity or a registered exception`
+- `TestPopulatedMigration_RestoresMissingUpdatedAtTrigger_PG` — **PASS** (trigger contract).
+- `TestPopulatedMigration_TenantIsolationThroughRepository_PG` — **PASS**, all 5 subtests:
+  per-tenant visibility, cross-tenant read, cross-tenant update, cross-tenant delete, and
+  create stamped with the authenticated tenant.
+
+**The restricted-pool premise was audited, not assumed.** `restrictedPool`
+(`cmd/migrate/populated_migration_pg_test.go:334`) creates `awo_app` as
+`NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT`, grants only the DML and
+`EXECUTE` the application path needs (no DDL, no ownership), applies `SET ROLE` per physical
+connection via `AfterConnect`, and then **fails the test** if `rolsuper`, `rolbypassrls` or
+table ownership is true. The security check was strengthened, not weakened, to make tests pass.
+
+### 13.5 Case 16 — API/repository consistency, correctly cited
+
+§8.2 case 15 cited only the repository-vs-database half. The HTTP half exists and passes:
+`api/router/sdui_acceptance_pg_test.go:614`,
+`TestSDUIAcceptance_EndToEnd_PG/07_dynamic_link_resolves_and_validates_its_target` — **PASS**,
+8 subtests through the **real HTTP API**:
+
+| Subtest | Covers |
+|---|---|
+| the form offers a type selector over the declared targets | options == the declared set; each `listUrl` is under `/api/v1/` so the picker inherits auth, tenant identity and RBAC |
+| the record picker is dependent, not a free-text identifier box | `select`, not `input-text`; source follows the selected type |
+| a valid target is accepted and round-trips | real `PATCH` then `GET`; both halves of the pair persisted and returned |
+| an undeclared target type is refused | **422**, body names `attached_to_type` |
+| an id without a type is refused | asserted on `POST` (where a half-pair is expressible) |
+| a type without an id is refused | both directions |
+| a cross-tenant target is refused | tenant boundary enforced at the API layer |
+| the pair can be cleared | both columns null |
+
+Together with case 15, **the brief's case 16 is fully covered at both layers.**
+
+### 13.6 PostgreSQL 15 / 16 — still UNVERIFIED
+
+Re-checked rather than assumed. §9's conclusion stands, with fresh evidence:
+
+- **Installed:** `psql (PostgreSQL) 18.7`; server reports `PostgreSQL 18.7 on aarch64-unknown-linux-android`. Only 18.7.
+- **No container runtime:** `docker`, `podman`, `nerdctl`, `lxc`, `proot-distro` — **all absent**.
+- **15/16 genuinely unobtainable on this host.** `apt-cache policy` gives `postgresql` candidate
+  **`18.7-1`** (the only version in `termux-main`) and `postgresql-glibc` candidate **`17.0`**.
+  `apt-cache madison postgresql` lists `18.7-1` alone. **Neither 15 nor 16 is installable.**
+- **CI does cover both** — `.github/workflows/ci.yml` runs a `postgres: ["15", "16"]` matrix
+  (`fail-fast: false`) plus a `postgres:16` `-race` job, with
+  `TEST_DATABASE_URL=postgres://admin:admin@localhost:5432/awo?sslmode=disable`.
+  **Per the brief, a workflow definition is not evidence.** No run is cited, and triggering one
+  requires a push — a stop condition. **Not done.**
+- **The version trap remains guarded:** `TestRoleSafety_AvoidsPostgres16OnlyPrivilegeTypes` — **PASS**
+  this session. It fails the build if `pg_has_role(…, 'MEMBER')` is narrowed to the
+  PostgreSQL-16-only `'SET'`, which on a 15 server would stop the process booting.
+
+**Status: UNVERIFIED (PostgreSQL 15), UNVERIFIED (PostgreSQL 16). PASS on PostgreSQL 18.7 only.**
+Exact commands to close it are in §9; both need either a push (CI) or a host with a container runtime.
+
+### 13.7 Real AMIS browser acceptance — still BLOCKED
+
+Re-checked, not assumed. Every §10 finding holds:
+
+- `chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`, `firefox`,
+  `playwright`, `chromedriver`, `geckodriver` — **all absent**.
+- `DISPLAY` **unset**; no `Xvfb`, no `termux-x11`; no container runtime to supply a display.
+- `web/package.json` still declares **exactly one devDependency: `vite ^7.3.8`**. No test runner,
+  no browser driver.
+- `web/node_modules` contains **no** `playwright`, `puppeteer`, `selenium`, `cypress` or `jsdom`.
+
+**None of the nine required demonstrations was executed.** No substitute was accepted: no generated-JSON
+assertion, HTTP test or Node-only check is reported as browser evidence. Note specifically that the
+HTTP coverage in §13.5 proves the **API contract**, not that AMIS renders — it is cited for case 16 only.
+
+**Status: BLOCKED.** Minimum tooling, and why it needs approval, are unchanged from §10.
+
+### 13.8 Full regression — including a reproduced infrastructure incident
+
+Static gates, run first:
+
+| Command | Exit code | Result |
+|---|---|---|
+| `gofmt -l .` | `0` | **PASS** — no output |
+| `go build ./...` | `0` | **PASS** |
+| `go vet ./...` | `0` | **PASS** |
+
+**Full suite, attempt 1 — FAILED on infrastructure, not on code.**
+
+```
+go test ./... -count=1 -p 2   → exit 1
+```
+58 packages `ok`, **31 packages FAIL**, 309 occurrences of `connection refused`, and **zero**
+code-level assertion failures. Every failure read:
+
+```
+db.SetupTestDB: ping: failed to connect to `user=admin database=awo`:
+127.0.0.1:5432 (localhost): dial error: dial tcp 127.0.0.1:5432: connect: connection refused
+```
+
+Diagnosis, from the PostgreSQL log:
+
+```
+2026-12-21 19:36:38.858 EAT [12432] FATAL: terminating connection due to unexpected postmaster exit
+```
+
+`pg_isready` → `no response`; `free -m` showed **102 MB free** with 3.6 GB of swap in use. The
+postmaster — **and Redis** — were killed by the device's low-memory killer mid-run. All 31 failing
+packages had `0.00s` durations, the signature of a harness that never reached a test body. **This is
+the same OOM incident §12 recorded, independently reproduced: a device memory limit, not a repository
+defect.** It is recorded rather than quietly retried.
+
+Recovery: removed the stale `postmaster.pid` (PID 4828, no live `postgres` process), restarted via
+`pg_ctl -D $PREFIX/var/lib/postgresql start`, restarted Redis, and confirmed both
+(`accepting connections`, `PONG`).
+
+**Full suite, attempt 2 — PASS.**
+
+```
+go test ./... -count=1 -p 2   → exit 0
+```
+
+| Metric | Value |
+|---|---|
+| Exit code | **0** |
+| Packages `ok` | **73** |
+| Packages `FAIL` | **0** |
+| `connection refused` | **0** |
+
+Real integration packages ran with real durations — these are executed DB tests, not skips:
+
+```
+ok  awo.so/awo/cmd/migrate          43.363s
+ok  awo.so/awo/cmd/awo              39.829s
+ok  awo.so/awo/contrib/pgx          13.332s
+ok  awo.so/awo/api/service          10.091s
+ok  awo.so/awo/api/router            4.397s
+ok  awo.so/awo/platform/iam          4.009s
+ok  awo.so/awo/events/outbox         2.547s
+ok  awo.so/awo/bootstrap             1.477s
+ok  awo.so/awo/platform/audit        1.038s
+ok  awo.so/awo/audit                 0.437s
+ok  awo.so/awo/migration/backfill    0.019s
+```
+
+All runs used
+`TEST_DATABASE_URL=DATABASE_URL=postgres://admin:admin@localhost:5432/awo?sslmode=disable`
+and `REDIS_URL=redis://localhost:6379`. Every migration test builds its own throwaway
+`awo_migtest_<uuid>` database (§2). **No production data was touched.** Output was not filtered
+for pass/fail determination.
+
+### 13.9 Re-verified gate summary
+
+| Gate | Status (2026-12-21) | Evidence |
+|---|---|---|
+| Repository baseline established | **PASS** | §13.1 |
+| Historical discrepancies identified | **PASS** — 5 found, 2 material | §13.2 |
+| Populated-migration tests | **PASS** — 15/15 | §13.4 |
+| `updated_at` trigger consistency | **PASS** | §13.4 |
+| Tenant isolation (repository, restricted role) | **PASS** — 5/5 | §13.4 |
+| Tenant isolation under concurrency | **PASS** | §13.3 |
+| Schema parity | **PASS** — 0 accepted differences | §13.4 |
+| Fresh-install vs upgrade fingerprint | **PASS** — **1083 entries match** | §13.4 |
+| Dynamic Link integrity, cases 1–16 | **PASS** | §13.3, §13.5 |
+| Dynamic Link concurrency (real PostgreSQL) | **PASS** — stable at `-count=3` | §13.3 |
+| Dynamic Link referential integrity over time | **CHARACTERISED — decision required** | §8.3, §13.3 |
+| `gofmt` / `go vet` / `go build` | **PASS** — exit 0 | §13.8 |
+| Full Go regression suite | **PASS** — exit 0, 73 ok / 0 fail | §13.8 |
+| PostgreSQL 18.7 | **PASS** | §13.4, §13.8 |
+| PostgreSQL 15 | **UNVERIFIED** | §13.6 |
+| PostgreSQL 16 | **UNVERIFIED** | §13.6 |
+| Real AMIS browser acceptance | **BLOCKED** | §13.7 |
+
+### 13.10 Remaining risks and decisions required
+
+1. **Dangling polymorphic references (decision required).** Confirmed reproducible. A target deleted
+   between validation and commit leaves an orphan; nothing detects it at read time. §8.3 lists four
+   options — recommendation remains **(4) accept and detect**, optionally with **(2)** a reverse-reference
+   guard in `Delete`. Closing it touches a database constraint or transaction strategy and therefore
+   **needs approval before implementation**. Not implemented in this session.
+2. **PostgreSQL 15/16 unverified.** Cannot be closed on this host at all. Needs CI (a push — operator's
+   call) or a container-capable machine.
+3. **AMIS browser acceptance blocked.** Needs a browser plus driver (~300 MB) — a substantial testing
+   dependency, which is a stop condition. Needs approval and a different host.
+4. **Device memory limit.** The full suite OOM-killed PostgreSQL once at `-p 2`. Re-running after a
+   restart succeeded, but the margin is thin and may require `-p 1` on this device.
+5. **Characterisation test will not catch regressions.** §13.3 — the orphan-window test documents
+   rather than asserts. Needs an assertion once a policy is chosen.
+6. **Committed and pushed contrary to the handover's premise.** `dd5b1dd` is already on `origin/main`.
+   Nothing can be un-pushed here; flagged so review starts from the right baseline.
+
+### 13.11 Final status
+
+**Sprint 3.1 is NOT complete and is NOT ready for acceptance.**
+
+Everything verifiable on this host passes, and the 2026-12-14 report's substantive claims were
+independently reproduced — including the 1083-entry fingerprint parity, the tenant-isolation
+evidence, and the Dynamic Link orphan window. But **three required gates remain open**: PostgreSQL 15
+(**UNVERIFIED**), PostgreSQL 16 (**UNVERIFIED**), and real AMIS browser acceptance (**BLOCKED**) —
+and the Dynamic Link referential-integrity trade-off needs an **explicit accept-or-fix decision**.
+
+Nothing in this report should be read as release readiness.
+
+---
+
+## 14. Addendum — what P1 subsequently changed
+
+This report is a dated record of the 2026-12-21 verification against `dd5b1dd`. The P1 work
+("transaction-safe reference validation") landed in the working tree afterwards and invalidated
+one of its findings. The original text above is left as written rather than edited in place, so
+that the record of what was observed stays intact; this addendum says what is no longer true.
+
+| §13.3 statement | Status now |
+|---|---|
+| `visibleIDs` probes with **no `FOR KEY SHARE`**, so a concurrent `DELETE` does not block | **No longer true.** The probe is now `SELECT "id" FROM "%s" WHERE "id" = ANY($1) FOR KEY SHARE` (`contrib/pgx/link_references.go:217`), and it runs in the write's own transaction (`requireTx`, `contrib/pgx/repo.go:884`). A concurrent hard delete of the target now blocks until the referencing transaction ends. |
+| `Delete` is a bare `DELETE … WHERE id = $1` with no reverse-reference guard | **Still true** (`contrib/pgx/repo.go:596`). |
+| §8.3's orphan window — a target deleted *after validation but before commit* leaves an orphan | **Closed.** `TestDynamicLink_ConcurrentCreateAndTargetDelete_PG` no longer characterises an orphan; it asserts the delete is refused (`SQLSTATE 55P03`) and that the final state carries zero orphans. |
+
+**What P1 did not change.** A target deleted *after* the referencing transaction commits is still
+unguarded for a DynamicLink: no foreign key is possible on a polymorphic column and `Delete`
+performs no reverse-reference scan. `TestDynamicLink_TargetDeletion_PG/5b` continues to
+characterise that deliberately. Closing it is the `RestrictAlways` design in
+`docs/audit/DELETION_AND_RETENTION_ARCHITECTURE.md` §8.2, which is not yet authorised.
+
+Everything else in §§1–13 — the populated-migration results, tenant-isolation evidence, the
+1083-entry fingerprint parity, the PostgreSQL 15/16 **UNVERIFIED** status and the AMIS browser
+**BLOCKED** status — is unaffected by P1 and stands as written.

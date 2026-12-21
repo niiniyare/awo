@@ -332,25 +332,42 @@ func isValidAggregateFn(fn driver.AggregateFn) bool {
 // Create inserts a new record. TenantID is sourced from TenantContext in ctx.
 func (r *Repository) Create(ctx context.Context, input driver.CreateInput) (*def.EntityRecord, error) {
 	tc := tenant.FromContext(ctx) // panics if no TenantContext — intentional
-	conn := connFromContext(ctx, r.pool)
-	id := uuid.New() // TODO: switch to UUIDv7 when available
+	id := uuid.New()              // TODO: switch to UUIDv7 when available
 	now := time.Now().UTC()
 
-	// Every Link/LinkList value must name a row this tenant can see. Checked
-	// on the same connection the INSERT will use, so the visibility test is
-	// the request's own RLS scope — the foreign key cannot do this, because
-	// PostgreSQL evaluates FK checks with RLS bypassed. See link_references.go.
-	if err := r.checkLinkReferences(ctx, input.Data); err != nil {
-		return nil, err
-	}
-	if err := r.checkDynamicLinkReferences(ctx, input.Data); err != nil {
-		return nil, err
-	}
+	// WithTx joins the caller's transaction when there is one and opens one
+	// otherwise, so validation and the INSERT are always in the same
+	// transaction and the probe's row locks survive until it commits. The
+	// service layer already wraps this call (api/service.EntityService.Create);
+	// establishing it here as well is what makes the guarantee a property of
+	// the repository rather than of whoever happens to call it.
+	var created *def.EntityRecord
+	err := r.WithTx(ctx, func(txCtx context.Context) error {
+		// Every Link/LinkList value must name a row this tenant can see.
+		// Checked on the same connection the INSERT will use, so the
+		// visibility test is the request's own RLS scope — the foreign key
+		// cannot do this, because PostgreSQL evaluates FK checks with RLS
+		// bypassed. See link_references.go.
+		if err := r.checkLinkReferences(txCtx, input.Data); err != nil {
+			return err
+		}
+		if err := r.checkDynamicLinkReferences(txCtx, input.Data); err != nil {
+			return err
+		}
 
-	if r.schema.IsSystem {
-		return r.createSystem(ctx, conn.db(), id, tc.TenantID, input, now)
+		conn := connFromContext(txCtx, r.pool)
+		var cerr error
+		if r.schema.IsSystem {
+			created, cerr = r.createSystem(txCtx, conn.db(), id, tc.TenantID, input, now)
+		} else {
+			created, cerr = r.createCustom(txCtx, conn.db(), id, tc.TenantID, input, now)
+		}
+		return cerr
+	})
+	if err != nil {
+		return nil, err
 	}
-	return r.createCustom(ctx, conn.db(), id, tc.TenantID, input, now)
+	return created, nil
 }
 
 func (r *Repository) createSystem(ctx context.Context, db execer, id, tenantID uuid.UUID, input driver.CreateInput, now time.Time) (*def.EntityRecord, error) {
@@ -424,21 +441,32 @@ func (r *Repository) createCustom(ctx context.Context, db execer, id, tenantID u
 
 // Update applies a partial patch to an existing record.
 func (r *Repository) Update(ctx context.Context, id uuid.UUID, input driver.UpdateInput) (*def.EntityRecord, error) {
-	conn := connFromContext(ctx, r.pool)
 	now := time.Now().UTC()
 
-	// Same tenant-scoped reference checks as Create — see their comments there.
-	if err := r.checkLinkReferences(ctx, input.Data); err != nil {
-		return nil, err
-	}
-	if err := r.checkDynamicLinkReferences(ctx, input.Data); err != nil {
-		return nil, err
-	}
+	// Same transaction guarantee as Create — see its comment.
+	var updated *def.EntityRecord
+	err := r.WithTx(ctx, func(txCtx context.Context) error {
+		// Same tenant-scoped reference checks as Create — see their comments there.
+		if err := r.checkLinkReferences(txCtx, input.Data); err != nil {
+			return err
+		}
+		if err := r.checkDynamicLinkReferences(txCtx, input.Data); err != nil {
+			return err
+		}
 
-	if r.schema.IsSystem {
-		return r.updateSystem(ctx, conn.db(), id, input, now)
+		conn := connFromContext(txCtx, r.pool)
+		var uerr error
+		if r.schema.IsSystem {
+			updated, uerr = r.updateSystem(txCtx, conn.db(), id, input, now)
+		} else {
+			updated, uerr = r.updateCustom(txCtx, conn.db(), id, input, now)
+		}
+		return uerr
+	})
+	if err != nil {
+		return nil, err
 	}
-	return r.updateCustom(ctx, conn.db(), id, input, now)
+	return updated, nil
 }
 
 func (r *Repository) updateSystem(ctx context.Context, db execer, id uuid.UUID, input driver.UpdateInput, now time.Time) (*def.EntityRecord, error) {
@@ -745,10 +773,48 @@ func (r *Repository) getByIDs(ctx context.Context, db execer, ids []uuid.UUID) (
 
 // BulkUpdate patches all records matching f. Hooks do not run.
 func (r *Repository) BulkUpdate(ctx context.Context, f *filter.Filter, patch driver.Patch) (int64, error) {
+	var affected int64
+	err := r.WithTx(ctx, func(txCtx context.Context) error {
+		n, err := r.bulkUpdateInTx(txCtx, f, patch)
+		affected = n
+		return err
+	})
+	return affected, err
+}
+
+// bulkUpdateInTx is BulkUpdate's body, always running inside a transaction.
+//
+// A bulk patch applies one set of values to every matching row, so any
+// Link/LinkList/DynamicLink value it carries is known up front and is validated
+// exactly once, against the same transaction that performs the UPDATE. Before
+// this, BulkUpdate validated only that each patched field was writable
+// (checkWritableField), which deliberately permits Link fields and a
+// DynamicLink's companion type column — so a bulk patch was the one write path
+// that could set a reference with no tenant-scoped check at all. The foreign key
+// would still have caught a nonexistent target, but an FK is evaluated with RLS
+// bypassed and so would have accepted another tenant's row; a DynamicLink had
+// only its type CHECK and would have accepted any id.
+//
+// No HTTP route reaches BulkUpdate today and its two in-tree callers patch
+// timestamps rather than references, so this closed a latent hole, not a live
+// one. It is closed anyway because "unreachable today" is not a property the
+// next caller inherits.
+func (r *Repository) bulkUpdateInTx(ctx context.Context, f *filter.Filter, patch driver.Patch) (int64, error) {
 	conn := connFromContext(ctx, r.pool)
 	where, err := sqlbuild.BuildWithAllowlist(f, 0, r.allow)
 	if err != nil {
 		return 0, fmt.Errorf("%s.BulkUpdate: %w", r.schema.TableName, err)
+	}
+
+	// Validated in the same transaction as the UPDATE below, so the probe's
+	// FOR KEY SHARE locks hold until this transaction ends. checkDynamicLink-
+	// References also rejects a patch that sets only one half of a polymorphic
+	// pair, which is what stops a bulk patch leaving a torn reference.
+	if err := r.checkLinkReferences(ctx, patch.Set); err != nil {
+		return 0, err
+	}
+	if err := r.checkDynamicLinkReferences(ctx, patch.Set); err != nil {
+		return 0, err
 	}
 
 	now := time.Now().UTC()
@@ -793,6 +859,33 @@ func (r *Repository) BulkUpdate(ctx context.Context, f *filter.Filter, patch dri
 	}
 	tag, err2 := conn.db().Exec(ctx, sql, args...)
 	return tag.RowsAffected(), dberr.Parse(err2, r.schema.TableName+".BulkUpdate")
+}
+
+// requireTx reports an error unless ctx carries an open transaction.
+//
+// It exists to make one contract explicit rather than incidental: an operation
+// whose correctness depends on a row lock surviving until commit must run in
+// the caller's transaction, not in one of its own. Reference validation is that
+// operation — it probes target rows with FOR KEY SHARE (see
+// link_references.go visibleIDs), and a lock taken in a transaction that then
+// commits is a lock that is gone before the write it was meant to guard.
+//
+// Before this check, validation ran through withReadTx, which joins an existing
+// transaction but otherwise opens and COMMITS one of its own. On the
+// service-wrapped paths that was harmless, because EntityService.Create and
+// Update already wrap the repository call in WithTx. On any path that did not,
+// the probe's lock was released before the INSERT — the guarantee looked
+// present and was not. Failing closed here means such a path is a loud error
+// instead of a silent hole; Create, Update and BulkUpdate each establish the
+// transaction themselves, so the error is unreachable from them by construction.
+func (r *Repository) requireTx(ctx context.Context, op string) error {
+	if tx.InTransaction(ctx) {
+		return nil
+	}
+	return fmt.Errorf(
+		"%s: %s requires an enclosing transaction (call Repository.WithTx): "+
+			"a row lock taken outside the write transaction does not survive to its commit",
+		r.schema.TableName, op)
 }
 
 // WithTx executes fn inside a database transaction.

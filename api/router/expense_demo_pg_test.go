@@ -80,7 +80,7 @@ func setupExpenseDemo(t *testing.T) *expenseDemo {
 	testdb.ApplySQL(t, pool, realMigration(t, "examples", "expense", "migrations", "001_create_business_expense.up.sql"))
 	testdb.ApplySQL(t, pool, `
 GRANT SELECT, INSERT, UPDATE, DELETE ON business_expense TO `+testdb.AppRole+`;
-GRANT SELECT ON iam_user TO `+testdb.AppRole+`;
+GRANT SELECT, UPDATE ON iam_user TO `+testdb.AppRole+`;
 GRANT SELECT, INSERT ON platform_audit_log TO `+testdb.AppRole+`;`)
 
 	// Real definitions: the expense entity, the iam_user it links to, and the

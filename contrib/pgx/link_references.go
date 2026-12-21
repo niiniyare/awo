@@ -85,14 +85,20 @@ type linkFieldTarget struct {
 // checkLinkReferences verifies that every Link/LinkList id present in data
 // names a row the caller's tenant can actually see.
 //
-// It runs through withReadTx, which reuses the write's own transaction when
-// there is one (the normal path: EntityService calls Create/Update inside
-// repo.WithTx) and otherwise opens a short-lived read transaction with the
-// tenant GUC set. Either way the visibility test is evaluated under the
-// request's own RLS scope — the same mistake LinkResolver.ResolveLinkLabels
-// documents (an autocommit query has no transaction for set_config's local
-// scope, so current_tenant_id() reads NULL) is avoided by construction rather
-// than by assuming a caller already set it up.
+// It runs in the caller's own transaction and requires one: see requireTx. The
+// visibility test is therefore evaluated under the request's own RLS scope —
+// the same mistake LinkResolver.ResolveLinkLabels documents (an autocommit
+// query has no transaction for set_config's local scope, so
+// current_tenant_id() reads NULL) is avoided by construction rather than by
+// assuming a caller already set it up.
+//
+// It used to run through withReadTx, which joins an existing transaction but
+// otherwise opens and commits a short-lived one of its own. That was adequate
+// while the probe took no locks, and became wrong the moment it did: a
+// FOR KEY SHARE taken in a transaction that then commits is released before the
+// write it was meant to guard. Create, Update, BulkCreate and BulkUpdate each
+// establish the transaction themselves, so requiring one here costs those paths
+// nothing and turns any future path that forgets into a loud error.
 //
 // Returns a *runtime.ValidationError naming each offending field, so an
 // out-of-scope reference comes back as a 422 the client can act on rather
@@ -135,30 +141,29 @@ func (r *Repository) checkLinkReferences(ctx context.Context, data map[string]an
 		return nil
 	}
 
-	err := r.withReadTx(ctx, func(txCtx context.Context) error {
-		db := connFromContext(txCtx, r.pool).db()
-		for _, c := range checks {
-			visible, err := r.visibleIDs(txCtx, db, c.lt.table, c.ids)
-			if err != nil {
-				return err
-			}
-			missing := make([]string, 0, len(c.ids))
-			for _, id := range c.ids {
-				if !visible[id] {
-					missing = append(missing, id.String())
-				}
-			}
-			if len(missing) > 0 {
-				sort.Strings(missing) // deterministic message
-				ve.AddField(c.lt.field, fmt.Sprintf(
-					"references a record that does not exist or is not accessible: %s",
-					joinUpTo(missing, 3)))
+	// The probe must run in the same transaction as the write it guards, and
+	// hold its row locks until that transaction ends. See requireTx.
+	if err := r.requireTx(ctx, "Link reference validation"); err != nil {
+		return err
+	}
+	db := connFromContext(ctx, r.pool).db()
+	for _, c := range checks {
+		visible, err := r.visibleIDs(ctx, db, c.lt.table, c.ids)
+		if err != nil {
+			return err
+		}
+		missing := make([]string, 0, len(c.ids))
+		for _, id := range c.ids {
+			if !visible[id] {
+				missing = append(missing, id.String())
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return err
+		if len(missing) > 0 {
+			sort.Strings(missing) // deterministic message
+			ve.AddField(c.lt.field, fmt.Sprintf(
+				"references a record that does not exist or is not accessible: %s",
+				joinUpTo(missing, 3)))
+		}
 	}
 	if ve.IsEmpty() {
 		return nil
@@ -170,9 +175,48 @@ func (r *Repository) checkLinkReferences(ctx context.Context, data map[string]an
 // caller's current tenant context. targetTable comes from compile-time schema
 // metadata (EntitySchema.TableName), never from request input — the same
 // convention every other interpolated table name in this package follows.
+//
+// # Why FOR KEY SHARE
+//
+// An unlocked probe is a time-of-check/time-of-use hole: the target can be
+// deleted between the probe and the referencing row's commit, leaving a
+// reference to a row that no longer exists. For an ordinary Link the foreign
+// key closes it (PostgreSQL takes its own KEY SHARE lock on the referenced row
+// while checking an FK), but a DynamicLink is polymorphic and can carry no FK,
+// so nothing closed it — see TestDynamicLink_ConcurrentCreateAndTargetDelete_PG,
+// which characterised exactly that orphan.
+//
+// FOR KEY SHARE is the weakest lock mode that closes it. Verified against
+// PostgreSQL 18.7:
+//
+//   - FOR KEY SHARE conflicts with FOR UPDATE, which a DELETE takes, so a
+//     concurrent hard delete of the target blocks until this transaction ends.
+//   - It does NOT conflict with FOR NO KEY UPDATE, which a plain UPDATE takes,
+//     so ordinary edits of the target row are not serialised behind reference
+//     validation. That is the whole reason for choosing it over FOR SHARE.
+//   - Two concurrent referrers both take FOR KEY SHARE, which is self-
+//     compatible, so creating references to the same target stays parallel.
+//
+// The consequence of that last point is also its limit: because FOR KEY SHARE
+// permits a concurrent plain UPDATE, it does NOT prevent a target being
+// *soft*-deleted (an UPDATE of a deleted_at column) between probe and commit.
+// Closing that requires FOR SHARE, which does serialise ordinary updates. Awo
+// has no soft delete today, so the stronger mode would buy nothing and cost
+// contention; see docs/audit/DELETION_AND_RETENTION_ARCHITECTURE.md §4.6 for
+// the per-target-class analysis to apply when soft delete lands.
+//
+// # Privilege requirement
+//
+// PostgreSQL requires UPDATE privilege on a table to take any row lock on it —
+// SELECT alone is refused with "permission denied", and DELETE or TRUNCATE do
+// not substitute (verified on 18.7). The serving role therefore needs UPDATE on
+// every Link/DynamicLink target table, which the generated grants already
+// provide (dbschema.Options.grants) and README's least-privilege setup grants
+// explicitly. A deployment that narrowed a target table to SELECT-only would see
+// reference validation fail closed rather than silently skip the lock.
 func (r *Repository) visibleIDs(ctx context.Context, db execer, targetTable string, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
 	rows, err := db.Query(ctx,
-		fmt.Sprintf(`SELECT "id" FROM "%s" WHERE "id" = ANY($1)`, targetTable), ids)
+		fmt.Sprintf(`SELECT "id" FROM "%s" WHERE "id" = ANY($1) FOR KEY SHARE`, targetTable), ids)
 	if err != nil {
 		return nil, fmt.Errorf("%s: link reference check against %q: %w",
 			r.schema.TableName, targetTable, err)
@@ -383,10 +427,13 @@ func (r *Repository) checkDynamicLinkReferences(ctx context.Context, data map[st
 		return nil
 	}
 
-	err := r.withReadTx(ctx, func(txCtx context.Context) error {
-		db := connFromContext(txCtx, r.pool).db()
+	if err := r.requireTx(ctx, "DynamicLink reference validation"); err != nil {
+		return err
+	}
+	err := func() error {
+		db := connFromContext(ctx, r.pool).db()
 		for _, c := range checks {
-			visible, err := r.visibleIDs(txCtx, db, c.table, []uuid.UUID{c.id})
+			visible, err := r.visibleIDs(ctx, db, c.table, []uuid.UUID{c.id})
 			if err != nil {
 				return err
 			}
@@ -396,7 +443,7 @@ func (r *Repository) checkDynamicLinkReferences(ctx context.Context, data map[st
 			}
 		}
 		return nil
-	})
+	}()
 	if err != nil {
 		return err
 	}

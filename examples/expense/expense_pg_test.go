@@ -92,7 +92,7 @@ func setupExpenseService(t *testing.T) (svc *service.EntityService, pool *pgxpoo
 	// already has a generated read route, so this grant is not a new
 	// privilege requirement — the stub table above simply never needed it
 	// while nothing read it.
-	testdb.ApplySQL(t, p, `GRANT SELECT ON iam_user TO `+testdb.AppRole+`;`)
+	testdb.ApplySQL(t, p, `GRANT SELECT, UPDATE ON iam_user TO `+testdb.AppRole+`;`)
 
 	repo := contribpgx.NewRepository(p, es)
 	pipeline := runtime.NewPipeline(schema, audit.NoopAuditWriter{})

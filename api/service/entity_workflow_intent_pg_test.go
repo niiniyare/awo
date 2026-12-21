@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS platform_tenant (
     id     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     status text NOT NULL DEFAULT 'ACTIVE'
 );
-GRANT SELECT ON platform_tenant TO awo_app;
+GRANT SELECT, UPDATE ON platform_tenant TO awo_app;
 `)
 	testdb.ApplySQL(t, pool, pgEntityDDL(wfEntityName))
 	testdb.ApplySQL(t, pool, platformAuditLogTestDDL)

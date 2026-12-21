@@ -87,7 +87,7 @@ func setupLinkScope(t *testing.T) *linkScopeFixture {
 	userSQL, err := os.ReadFile(filepath.Join("..", "..", "platform", "iam", "migrations", "001_iam_user.up.sql"))
 	require.NoError(t, err)
 	testdb.ApplySQL(t, pool, string(userSQL))
-	testdb.ApplySQL(t, pool, `GRANT SELECT ON iam_user TO `+testdb.AppRole+`;`)
+	testdb.ApplySQL(t, pool, `GRANT SELECT, UPDATE ON iam_user TO `+testdb.AppRole+`;`)
 	testdb.ApplySQL(t, pool, linkScopeDDL)
 
 	tenantA := testdb.CreateTenant(t, pool, "ACTIVE")

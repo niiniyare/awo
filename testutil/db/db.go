@@ -279,7 +279,7 @@ CREATE TABLE IF NOT EXISTS platform_tenant (
     id     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     status text NOT NULL DEFAULT 'ACTIVE'
 );
-GRANT SELECT ON platform_tenant TO ` + AppRole + `;
+GRANT SELECT, UPDATE ON platform_tenant TO ` + AppRole + `;
 `
 	if _, err := q.ExecSQL(ctx, ddl); err != nil {
 		t.Fatalf("db.InstallTenantLifecycle: create platform_tenant: %v", err)

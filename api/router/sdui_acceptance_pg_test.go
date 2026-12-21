@@ -161,7 +161,7 @@ func setupSDUIAcceptance(t *testing.T) *sduiAcceptance {
 	testdb.ApplySQL(t, pool, realMigration(t, "platform", "audit", "migrations", "001_platform_audit_log.up.sql"))
 	testdb.ApplySQL(t, pool, sduiCheckDDL)
 	testdb.ApplySQL(t, pool, `
-GRANT SELECT ON iam_user TO `+testdb.AppRole+`;
+GRANT SELECT, UPDATE ON iam_user TO `+testdb.AppRole+`;
 GRANT SELECT, INSERT ON platform_audit_log TO `+testdb.AppRole+`;`)
 
 	reg, err := registry.BuildFrom([]def.EntityDefinition{

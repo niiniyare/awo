@@ -347,15 +347,28 @@ END $$;`); err != nil {
 	}
 
 	// Exactly the privileges the application path needs in this database:
-	// DML on its own table, SELECT on the tables set_tenant_context and link
-	// validation read (set_tenant_context is SECURITY INVOKER, so it needs
-	// SELECT on platform_tenant in the caller's own right), and EXECUTE on the
-	// two tenant-context functions. Deliberately no DDL and no ownership.
+	// DML on its own table, read access to the tables set_tenant_context and
+	// link validation touch (set_tenant_context is SECURITY INVOKER, so it
+	// needs SELECT on platform_tenant in the caller's own right), and EXECUTE
+	// on the two tenant-context functions. Deliberately no DDL and no ownership.
+	//
+	// The link target tables are granted UPDATE as well as SELECT, and that is
+	// a privilege requirement rather than a convenience: PostgreSQL refuses any
+	// row lock on a table the role holds only SELECT on ("permission denied",
+	// SQLSTATE 42501 — DELETE and TRUNCATE do not substitute, verified on 18.7),
+	// and reference validation locks its probe rows FOR KEY SHARE so the lock
+	// survives to the write's commit (contrib/pgx/link_references.go visibleIDs).
+	// Granting it does not weaken what this pool exists to prove: RLS applies to
+	// an UPDATE exactly as it does to a SELECT, and the assertion below still
+	// requires the role to be a non-superuser, non-BYPASSRLS, non-owner. The
+	// real schema grants the serving role SELECT/INSERT/UPDATE/DELETE on every
+	// entity table anyway (dbschema.Options.grants, and README's least-privilege
+	// setup), so this brings the fixture closer to production, not further from it.
 	if _, err := f.pool.Exec(f.ctx, `
 GRANT USAGE ON SCHEMA public TO awo_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON business_popcheck TO awo_app;
-GRANT SELECT ON platform_tenant TO awo_app;
-GRANT SELECT ON iam_user TO awo_app;
+GRANT SELECT, UPDATE ON platform_tenant TO awo_app;
+GRANT SELECT, UPDATE ON iam_user TO awo_app;
 GRANT EXECUTE ON FUNCTION set_tenant_context(uuid) TO awo_app;
 GRANT EXECUTE ON FUNCTION current_tenant_id() TO awo_app;`); err != nil {
 		t.Fatalf("restrictedPool: grant privileges: %v", err)

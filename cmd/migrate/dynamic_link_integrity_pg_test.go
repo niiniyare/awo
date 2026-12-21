@@ -41,6 +41,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"awo.so/awo/compiler"
@@ -538,16 +539,41 @@ WHERE conrelid = 'business_popcheck'::regclass
 //
 // The two operations are interleaved deliberately rather than merely run at the
 // same time, because a plain race would pass or fail by timing and prove
-// nothing. The referencing transaction is held open past its validation probe;
-// the delete then runs and commits; only then does the referencing transaction
-// commit. If the design closed this window, the commit would fail.
+// nothing.
+//
+// # What changed (P1)
+//
+// This test previously CHARACTERISED an orphan: the probe was an unlocked
+// SELECT, so the delete committed inside the validation window and the
+// referencing row was left pointing at nothing. Reference validation now locks
+// its probe rows FOR KEY SHARE and runs in the write's own transaction
+// (contrib/pgx/link_references.go visibleIDs, contrib/pgx/repo.go requireTx),
+// so the delete can no longer commit in that window. The test now ASSERTS the
+// window is closed instead of describing it.
+//
+// Determinism comes from lock_timeout rather than from waiting: the deleting
+// transaction is given a bounded timeout, so "it blocked" is observable as
+// SQLSTATE 55P03 instead of as a hang. An earlier version of this test
+// deadlocked precisely because the delete genuinely blocks now — the referencing
+// transaction was waiting for the delete to finish while the delete waited for
+// the referencing transaction's lock.
+//
+// # What this does NOT prove
+//
+// Only the time-of-check/time-of-use window is closed. Once the referencing
+// transaction commits and releases its lock, nothing stops a later DELETE of a
+// still-referenced target: a DynamicLink carries no foreign key, and Delete has
+// no reverse-reference guard. That is the RestrictAlways work in
+// docs/audit/DELETION_AND_RETENTION_ARCHITECTURE.md §8.2, deliberately outside
+// P1. The final assertion below therefore checks the pair is intact and the
+// target still present at the end of THIS interleaving, not that the target is
+// permanently undeletable.
 func TestDynamicLink_ConcurrentCreateAndTargetDelete_PG(t *testing.T) {
 	f := setupDynamicLink(t, nil)
 	victim := f.newTargetUser(t, f.tenantA, "toctou@example.test")
 
-	// Transaction 1: validate against the target, then pause before commit.
 	validated := make(chan struct{})
-	deleted := make(chan struct{})
+	release := make(chan struct{})
 	var createErr error
 	var createdID uuid.UUID
 
@@ -562,17 +588,19 @@ func TestDynamicLink_ConcurrentCreateAndTargetDelete_PG(t *testing.T) {
 				return e
 			}
 			createdID = rec.ID
-			// Validation has passed and the INSERT is in this transaction but
-			// not yet committed. Let the delete proceed now.
+			// Validation has passed, its FOR KEY SHARE lock is held, and the
+			// INSERT is in this transaction but not yet committed.
 			close(validated)
-			<-deleted
+			<-release
 			return nil
 		})
 	}()
 
 	<-validated
 
-	// Transaction 2, a genuinely separate connection: delete the target.
+	// A genuinely separate connection tries to delete the target inside the
+	// window. It must not be able to: bounded by lock_timeout so the block is
+	// reported rather than waited on.
 	delErr := func() error {
 		conn, err := f.restricted.Acquire(f.ctx)
 		if err != nil {
@@ -587,45 +615,64 @@ func TestDynamicLink_ConcurrentCreateAndTargetDelete_PG(t *testing.T) {
 		if _, err := tx.Exec(f.ctx, `SELECT set_tenant_context($1)`, f.tenantA); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(f.ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(f.ctx, `DELETE FROM iam_user WHERE id = $1`, victim); err != nil {
 			return err
 		}
 		return tx.Commit(f.ctx)
 	}()
-	close(deleted)
+
+	// The delete must have been refused while the reference was being written.
+	if delErr == nil {
+		close(release)
+		wg.Wait()
+		t.Fatal("REGRESSION: a target was deleted inside the reference-validation " +
+			"window — the FOR KEY SHARE probe did not hold. This is the orphan " +
+			"window this test exists to keep closed.")
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(delErr, &pgErr) && pgErr.Code == "55P03" {
+		t.Logf("the delete was blocked by the reference validation lock, as required: %v", delErr)
+	} else {
+		t.Fatalf("expected the delete to block (SQLSTATE 55P03 lock_not_available), got: %v", delErr)
+	}
+
+	close(release)
 	wg.Wait()
 
-	// Report what actually happened, in both directions.
-	switch {
-	case delErr != nil:
-		// If PostgreSQL blocked the delete, the window is closed — record how.
-		t.Logf("the delete was refused while the referencing transaction was open: %v", delErr)
-		if createErr != nil {
-			t.Errorf("the create should then have succeeded, got: %v", createErr)
-		}
-	case createErr != nil:
-		t.Logf("the create failed once its target was deleted mid-transaction: %v", createErr)
-	default:
-		// Both succeeded: the window is open and produced an orphan.
-		var targetExists bool
-		if err := f.pool.QueryRow(f.ctx,
-			`SELECT EXISTS(SELECT 1 FROM iam_user WHERE id=$1)`, victim).Scan(&targetExists); err != nil {
-			t.Fatalf("re-check target: %v", err)
-		}
-		gotID, _ := f.storedTarget(t, createdID)
-		if !targetExists && gotID != nil && *gotID == victim {
-			t.Logf("CHARACTERISED (answers the brief directly): a target deleted after "+
-				"validation but before commit DOES leave an orphaned polymorphic reference. "+
-				"business_popcheck %s references deleted iam_user %s. "+
-				"Cause: checkDynamicLinkReferences probes with an unlocked SELECT "+
-				"(contrib/pgx/link_references.go visibleIDs) — a real FK would take a "+
-				"KEY SHARE row lock and make the concurrent DELETE block. "+
-				"See the verification report for the trade-off and alternatives.",
-				createdID, victim)
-		} else {
-			t.Logf("both transactions committed; target_exists=%v stored_id=%v",
-				targetExists, gotID)
-		}
+	if createErr != nil {
+		t.Fatalf("the reference write should have succeeded: %v", createErr)
+	}
+
+	// Final database state: the pair is intact and the target it names exists.
+	var targetExists bool
+	if err := f.pool.QueryRow(f.ctx,
+		`SELECT EXISTS(SELECT 1 FROM iam_user WHERE id=$1)`, victim).Scan(&targetExists); err != nil {
+		t.Fatalf("re-check target: %v", err)
+	}
+	if !targetExists {
+		t.Error("the target must still exist: its deletion was refused")
+	}
+	gotID, gotType := f.storedTarget(t, createdID)
+	if gotID == nil || *gotID != victim {
+		t.Errorf("stored target id = %v, want %v", gotID, victim)
+	}
+	if gotType == nil || *gotType != "iam_user" {
+		t.Errorf("stored target type = %v, want iam_user", gotType)
+	}
+
+	// No orphan: the reference resolves to a row that is really there.
+	var orphans int
+	if err := f.pool.QueryRow(f.ctx, `
+SELECT count(*) FROM business_popcheck b
+WHERE b.attached_to_type = 'iam_user' AND b.attached_to IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM iam_user u WHERE u.id = b.attached_to)`).Scan(&orphans); err != nil {
+		t.Fatalf("orphan audit: %v", err)
+	}
+	if orphans != 0 {
+		t.Errorf("orphaned polymorphic references = %d, want 0", orphans)
 	}
 
 	// Whatever happened, tenant isolation must be untouched — the thing that
