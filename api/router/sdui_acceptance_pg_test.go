@@ -230,7 +230,7 @@ VALUES ('%s','%s','%s', 99.00, 'supplies', '%s');`,
 	}}
 
 	audit.Register(audit.EntityAuditConfig{
-		EntityName: "business_sduicheck", Enabled: true, Category: audit.CategoryData,
+		EntityName: "business_sduicheck", Category: audit.CategoryData,
 	})
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})

@@ -244,12 +244,16 @@ func TestPipeline_HookError_ShortCircuits(t *testing.T) {
 	}
 }
 
-func TestPipeline_AllowAudit_False_SkipsWrite(t *testing.T) {
+// TestPipeline_AuditIsUnconditional replaces the former
+// TestPipeline_AllowAudit_False_SkipsWrite. That test set DisableAudit: true
+// and asserted the writer was never called — the behaviour ADR-027 removed.
+// The inverse is now the contract, so the case most likely to regress (an
+// entity that used to opt out) is the one asserted.
+func TestPipeline_AuditIsUnconditional(t *testing.T) {
 	cap := &auditCapture{}
 	schema := mustCompile(&def.SystemDefinition{
 		Name: "widget", Module: "test",
-		Fields:       []def.FieldDef{{Name: "name", Type: def.FieldTypeData}},
-		DisableAudit: true,
+		Fields: []def.FieldDef{{Name: "name", Type: def.FieldTypeData}},
 	})
 	p := NewPipeline(schema, cap)
 
@@ -257,8 +261,8 @@ func TestPipeline_AllowAudit_False_SkipsWrite(t *testing.T) {
 	if err := p.RunAuditRecord(context.Background(), record, nil, record.Data); err != nil {
 		t.Fatalf("RunAuditRecord: %v", err)
 	}
-	if cap.called {
-		t.Error("AuditWriter.Write must NOT be called when DisableAudit=true")
+	if !cap.called {
+		t.Error("AuditWriter.Write must be called: no definition-level opt-out exists any more (ADR-027)")
 	}
 }
 

@@ -91,7 +91,6 @@ type EntityDefinition interface {
 
 	// AllowAudit returns whether the framework writes audit records for
 	// mutations to this entity. Defaults to true (opt-out model).
-	// Set [SystemDefinition.DisableAudit] = true to opt out for
 	// high-frequency internal bookkeeping entities.
 	AllowAudit() bool
 
@@ -228,12 +227,6 @@ type SystemDefinition struct {
 	// See [Scope] constants for available values.
 	Scope Scope
 
-	// DisableAudit opts this entity out of framework audit logging.
-	// Default (zero value): false — audit is enabled by default.
-	// Set true only for high-frequency internal bookkeeping entities where
-	// audit volume would be prohibitive (e.g. iam_session_event counters).
-	DisableAudit bool
-
 	// NoUpdatedAt declares that this entity's real table does NOT carry an
 	// "updated_at" column — set true only for a genuinely immutable-after-
 	// create table (the migration itself must omit the column and its
@@ -290,7 +283,17 @@ func (d *SystemDefinition) EntityScope() Scope {
 	}
 	return d.Scope
 }
-func (d *SystemDefinition) AllowAudit() bool      { return !d.DisableAudit }
+
+// AllowAudit reports whether the framework writes audit records for this
+// entity. It is always true.
+//
+// ADR-027 made audit unconditional: the DisableAudit field this once
+// delegated to is gone, along with the feature flag and
+// EntityAuditConfig.Enabled. The method itself is retained because
+// EntityDefinition is a frozen contract — removing a method would break
+// every implementer — and because an entity profile will supply the only
+// legitimate exemption (Operational, Internal) from K1.
+func (d *SystemDefinition) AllowAudit() bool      { return true }
 func (d *SystemDefinition) IsSystem() bool        { return true }
 func (d *SystemDefinition) HasUpdatedAt() bool    { return !d.NoUpdatedAt }
 func (d *SystemDefinition) HasCustomFields() bool { return !d.NoCustomFields }
@@ -365,10 +368,6 @@ type CustomDefinition struct {
 	// Scope declares the data isolation boundary for this entity.
 	// Default (zero value): [ScopeTenant].
 	Scope Scope
-
-	// DisableAudit opts this entity out of framework audit logging.
-	// Default (zero value): false — audit is enabled by default.
-	DisableAudit bool
 }
 
 // Ensure CustomDefinition implements EntityDefinition at compile time.
@@ -410,7 +409,9 @@ func (d *CustomDefinition) EntityScope() Scope {
 	}
 	return d.Scope
 }
-func (d *CustomDefinition) AllowAudit() bool { return !d.DisableAudit }
+
+// AllowAudit always reports true — see SystemDefinition.AllowAudit.
+func (d *CustomDefinition) AllowAudit() bool { return true }
 func (d *CustomDefinition) IsSystem() bool   { return false }
 
 // HasUpdatedAt/HasCustomFields are fixed, not configurable, for custom

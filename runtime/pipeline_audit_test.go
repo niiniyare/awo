@@ -63,7 +63,6 @@ func TestRunAuditRecord_Noop(t *testing.T) {
 	// Register entity audit config (Enabled=true by default).
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: "noop_audit_entity",
-		Enabled:    true,
 		Category:   audit.CategoryData,
 	})
 
@@ -73,9 +72,11 @@ func TestRunAuditRecord_Noop(t *testing.T) {
 	}
 }
 
-// TestRunAuditRecord_DisabledEntity verifies that RunAuditRecord skips the
-// write when EntityAuditConfig.Enabled is false.
-func TestRunAuditRecord_DisabledEntity(t *testing.T) {
+// TestRunAuditRecord_NoEntityLevelOptOut verifies that RunAuditRecord always
+// reaches the writer. It previously asserted the opposite — that the write
+// was skipped when EntityAuditConfig.Enabled was false — which ADR-027
+// removed along with the field.
+func TestRunAuditRecord_NoEntityLevelOptOut(t *testing.T) {
 	t.Parallel()
 
 	const entityName = "disabled_audit_entity"
@@ -83,12 +84,14 @@ func TestRunAuditRecord_DisabledEntity(t *testing.T) {
 		Name: entityName, Module: "test", Label: "Disabled",
 	})
 
-	failing := &audit.FailingWriter{Err: errors.New("must not be called")}
+	// The writer fails, so reaching it is observable. Registering a config
+	// for the entity is the closest thing left to an opt-out: it supplies
+	// Category only, never an on/off switch (ADR-027).
+	failing := &audit.FailingWriter{Err: errors.New("writer reached")}
 	pipeline := runtime.NewPipeline(schema, failing)
 
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    false,
 		Category:   audit.CategoryData,
 	})
 
@@ -100,10 +103,12 @@ func TestRunAuditRecord_DisabledEntity(t *testing.T) {
 		Meta:       def.RecordMeta{Actor: &def.Actor{UserID: uuid.New()}},
 	}
 
-	// FailingWriter.Write must not be called; if it is, an error is returned.
+	// The writer must be reached: no registry entry, definition field or
+	// feature flag can skip it any more.
 	err := pipeline.RunAuditRecord(context.Background(), record, nil, record.Data)
-	if err != nil {
-		t.Errorf("RunAuditRecord for disabled entity: unexpected error %v", err)
+	if err == nil {
+		t.Error("RunAuditRecord returned nil: the audit write was skipped, but no " +
+			"entity-level opt-out exists under ADR-027")
 	}
 }
 
@@ -123,7 +128,6 @@ func TestRunAuditRecord_RecordingWriter(t *testing.T) {
 
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    true,
 		Category:   audit.CategoryData,
 	})
 
@@ -182,7 +186,7 @@ func TestRunAuditRecord_OperationDerivation(t *testing.T) {
 		Name: entityName, Module: "test", Label: "OpDerivation",
 	})
 	audit.Register(audit.EntityAuditConfig{
-		EntityName: entityName, Enabled: true, Category: audit.CategoryData,
+		EntityName: entityName, Category: audit.CategoryData,
 	})
 
 	base := &def.EntityRecord{
@@ -235,7 +239,6 @@ func TestRunAuditRecord_PropagatesOnAdmin(t *testing.T) {
 	})
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    true,
 		Category:   audit.CategoryAdmin, // ADMIN → Propagate policy
 	})
 
@@ -256,9 +259,11 @@ func TestRunAuditRecord_PropagatesOnAdmin(t *testing.T) {
 	}
 }
 
-// TestRunAuditRecord_SuppressesOnData verifies that DATA category audit
-// failures are suppressed — the mutation should succeed.
-func TestRunAuditRecord_SuppressesOnData(t *testing.T) {
+// TestRunAuditRecord_PropagatesOnData verifies that a DATA category audit
+// failure reaches the caller, so the surrounding transaction rolls back.
+// ADR-017 suppressed exactly this case, which is the one that matters: DATA
+// is the default category for entity CRUD.
+func TestRunAuditRecord_PropagatesOnData(t *testing.T) {
 	t.Parallel()
 
 	const entityName = "data_suppress_entity"
@@ -267,8 +272,7 @@ func TestRunAuditRecord_SuppressesOnData(t *testing.T) {
 	})
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    true,
-		Category:   audit.CategoryData, // DATA → SilentSuppress policy
+		Category:   audit.CategoryData, // the default for entity CRUD
 	})
 
 	pipeline := runtime.NewPipeline(schema, &audit.FailingWriter{Err: errors.New("transient DB error")})
@@ -282,7 +286,8 @@ func TestRunAuditRecord_SuppressesOnData(t *testing.T) {
 	}
 
 	err := pipeline.RunAuditRecord(context.Background(), record, nil, record.Data)
-	if err != nil {
-		t.Errorf("DATA category failure must be suppressed; got error: %v", err)
+	if err == nil {
+		t.Error("a DATA category audit failure must reach the caller so the transaction " +
+			"rolls back (ADR-027); suppressing it leaves a committed, unrecorded mutation")
 	}
 }

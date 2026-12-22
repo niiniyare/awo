@@ -166,7 +166,6 @@ func setupPGService(t *testing.T, entityName string, category audit.EventCategor
 
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    true,
 		Category:   category,
 	})
 
@@ -286,7 +285,7 @@ func TestEntityService_PG_Create_HookFailure_RollsBackMutationAuditAndOutbox(t *
 	es := schema.ByName[entityName]
 	require.NotNil(t, es)
 
-	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Category: audit.CategoryData})
 
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)
@@ -339,6 +338,64 @@ func TestEntityService_PG_Create_AdminAuditFailure_RollsBackMutationAndOutbox(t 
 	require.NoError(t, testdb.QueryRowSQL(t, h.pool, `SELECT COUNT(*) FROM events_outbox`).Scan(&outboxCount))
 	assert.Equal(t, 0, entityCount, "the mutation must not commit when a mandatory (ADMIN) audit write fails")
 	assert.Equal(t, 0, outboxCount, "no outbox row can survive when the surrounding transaction rolled back")
+}
+
+// ── Test C2 — DATA audit failure rolls back the mutation (ADR-027) ──────────
+//
+// ADR-017 made this the exception: only ADMIN and SECURITY propagated an
+// audit write failure, and entity CRUD defaults to CategoryData, so for every
+// ordinary business entity a failed audit write was logged at WARN and the
+// mutation committed anyway. Audit was mandatory in the code path and
+// optional in the outcome.
+//
+// ADR-027 removes the distinction. This is Test C with the one thing changed
+// that used to decide the result — the category — so a regression that
+// reinstates any category-driven leniency fails here rather than silently
+// reopening the compliance gap.
+
+func TestEntityService_PG_Create_DataAuditFailure_RollsBackMutationAndOutbox(t *testing.T) {
+	h := setupPGService(t, pgEntityName, audit.CategoryData)
+	// The same genuine insufficient_privilege error as Test C, not a mock.
+	testdb.ApplySQL(t, h.pool, `REVOKE INSERT ON platform_audit_log FROM awo_app;`)
+
+	tenantID, ctx := pgActivateTenant(t, h.pool)
+	actor := &def.Actor{UserID: uuid.New(), TenantID: tenantID}
+
+	_, err := h.svc.Create(ctx, map[string]any{"status": "draft"}, actor)
+	require.Error(t, err, "a CategoryData audit failure must propagate (ADR-027), causing Create to fail")
+
+	var entityCount, outboxCount int
+	require.NoError(t, testdb.QueryRowSQL(t, h.pool, `SELECT COUNT(*) FROM `+pgEntityName).Scan(&entityCount))
+	require.NoError(t, testdb.QueryRowSQL(t, h.pool, `SELECT COUNT(*) FROM events_outbox`).Scan(&outboxCount))
+	assert.Equal(t, 0, entityCount, "the mutation must not commit when the audit write fails, whatever the category")
+	assert.Equal(t, 0, outboxCount, "no outbox row can survive when the surrounding transaction rolled back")
+}
+
+// TestEntityService_PG_Update_DataAuditFailure_RollsBackMutation covers the
+// update path as well as create: the row must still hold its original value
+// after a failed audit write, not a half-applied change.
+func TestEntityService_PG_Update_DataAuditFailure_RollsBackMutation(t *testing.T) {
+	h := setupPGService(t, pgEntityName, audit.CategoryData)
+	tenantID, ctx := pgActivateTenant(t, h.pool)
+	actor := &def.Actor{UserID: uuid.New(), TenantID: tenantID}
+
+	created, err := h.svc.Create(ctx, map[string]any{"status": "draft"}, actor)
+	require.NoError(t, err, "the initial create must succeed while audit still works")
+
+	testdb.ApplySQL(t, h.pool, `REVOKE INSERT ON platform_audit_log FROM awo_app;`)
+	// ApplySQL resets the session to the owner role so it can run DDL, and the
+	// owner is a superuser that the REVOKE above does not restrain. Switch back
+	// to awo_app, or the update under test would run with the very privilege
+	// this test removes.
+	testdb.ActivateTenant(t, h.pool, tenantID)
+
+	_, err = h.svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor)
+	require.Error(t, err, "a CategoryData audit failure on update must propagate (ADR-027)")
+
+	var status string
+	require.NoError(t, testdb.QueryRowSQL(t,
+		h.pool, `SELECT status FROM `+pgEntityName+` WHERE id = $1`, created.ID).Scan(&status))
+	assert.Equal(t, "draft", status, "the update must roll back entirely when its audit write fails")
 }
 
 // ── Test D — Outbox failure rolls back mutation (unconditional, ADR-025 §6) ─

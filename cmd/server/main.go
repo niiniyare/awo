@@ -134,24 +134,8 @@ func main() {
 	if err := auditScorer.Warm(ctx); err != nil {
 		slog.Warn("audit scorer warm failed; using default scoring rules", "err", err)
 	}
-	// FlagLoader reads the feature flag from platform_audit_config.
-	// When the table does not exist (pre-migration), the query fails and the
-	// loader returns false — legacy audit system remains active (ADR-019 Phase 2).
-	auditFlagLoader := audit.FlagLoader(func(ctx context.Context) bool {
-		var value string
-		err := pool.QueryRow(
-			ctx,
-			"SELECT value FROM platform_audit_config WHERE key = 'feature.unified_audit.enabled'",
-		).Scan(&value)
-		if err != nil {
-			slog.Warn("audit: feature flag read failed; unified audit disabled", "err", err)
-			return false
-		}
-		return value == "true"
-	})
-
-	auditWriter := audit.NewTransactionalWriter(contrib.NewPoolQuerier(result.Pool), auditSanitizer, auditScorer).
-		WithFlagLoader(auditFlagLoader)
+	// No flag loader: ADR-027 made audit unconditional.
+	auditWriter := audit.NewTransactionalWriter(contrib.NewPoolQuerier(result.Pool), auditSanitizer, auditScorer)
 
 	// IAM module — authenticates users and manages sessions.
 	// Construct the SessionStore and token cache from the shared Redis client,

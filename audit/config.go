@@ -13,10 +13,6 @@ type EntityAuditConfig struct {
 	// Must match the value returned by EntityDefinition.EntityName().
 	EntityName string
 
-	// Enabled controls whether audit records are written for this entity.
-	// Default: true.
-	Enabled bool
-
 	// Category overrides the default EventCategory for DATA-class entities.
 	// Entities in IAM or platform modules may declare CategoryAdmin or
 	// CategorySecurity here. Default: CategoryData.
@@ -42,7 +38,6 @@ type EntityAuditConfig struct {
 
 // defaultConfig is returned for entities that have not called Register.
 var defaultConfig = EntityAuditConfig{
-	Enabled:  true,
 	Category: CategoryData,
 	Severity: SeverityInfo,
 }

@@ -164,7 +164,7 @@ func TestEntityService_PG_DeleteBatch_LifecycleRestrictedRecord_WholeBatchRolled
 	es := schema.ByName[entityName]
 	require.NotNil(t, es)
 
-	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Category: audit.CategoryData})
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)
 	repo := contribpgx.NewRepository(pool, es)

@@ -126,7 +126,6 @@ func buildTestService(t *testing.T, aw audit.AuditWriter) (*service.EntityServic
 
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: svcEntityName,
-		Enabled:    true,
 		Category:   audit.CategoryData,
 	})
 
@@ -261,7 +260,6 @@ func TestEntityService_Create_AuditFailurePropagate(t *testing.T) {
 	schema := buildServiceTestSchema(t, d)
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    true,
 		Category:   audit.CategoryAdmin, // Propagate
 	})
 
@@ -310,7 +308,6 @@ func TestEntityService_Create_HookOrderPreserved(t *testing.T) {
 	schema := buildServiceTestSchema(t, d)
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: "svc_hook_order",
-		Enabled:    true,
 		Category:   audit.CategoryData,
 	})
 

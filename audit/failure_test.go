@@ -4,85 +4,38 @@ import (
 	"context"
 	"errors"
 	"testing"
-
-	"github.com/google/uuid"
-
-	"awo.so/awo/def"
 )
 
-func TestPolicyFor(t *testing.T) {
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write(context.Context, AuditRecord) error { return w.err }
+
+// TestApply_PropagatesForEveryCategory is the whole of ADR-027's failure
+// contract. Under ADR-017 only ADMIN and SECURITY propagated, and entity CRUD
+// defaults to CategoryData — so the category that mattered most in practice
+// was the one that let a mutation commit unrecorded.
+func TestApply_PropagatesForEveryCategory(t *testing.T) {
 	t.Parallel()
 
-	propagate := []EventCategory{CategoryAdmin, CategorySecurity}
-	for _, cat := range propagate {
-		if got := PolicyFor(cat); got != FailurePolicyPropagate {
-			t.Errorf("PolicyFor(%v) = %v, want Propagate", cat, got)
-		}
-	}
-
-	suppress := []EventCategory{CategoryData, CategoryAuth, CategoryAccess, CategoryWorkflow, CategorySystem, CategoryOutbound}
-	for _, cat := range suppress {
-		if got := PolicyFor(cat); got != FailurePolicySilentSuppress {
-			t.Errorf("PolicyFor(%v) = %v, want SilentSuppress", cat, got)
-		}
+	want := errors.New("audit table unavailable")
+	for _, cat := range []EventCategory{
+		CategoryAdmin, CategorySecurity, CategoryData, CategoryAuth,
+		CategoryAccess, CategoryWorkflow, CategorySystem, CategoryOutbound,
+	} {
+		t.Run(string(cat), func(t *testing.T) {
+			err := Apply(context.Background(), failingWriter{err: want}, AuditRecord{EventCategory: cat})
+			if !errors.Is(err, want) {
+				t.Errorf("Apply with category %q returned %v, want the writer error — "+
+					"a suppressed audit failure leaves the mutation committed and unrecorded", cat, err)
+			}
+		})
 	}
 }
 
-func TestApply_Propagate(t *testing.T) {
+func TestApply_ReturnsNilWhenTheWriteSucceeds(t *testing.T) {
 	t.Parallel()
 
-	wantErr := errors.New("db failure")
-	w := &FailingWriter{Err: wantErr}
-
-	rec := AuditRecord{
-		TenantID:      uuid.New(),
-		EntityName:    "platform_tenant",
-		Operation:     OperationCreate,
-		EventCategory: CategoryAdmin, // → Propagate
-		Actor:         &def.Actor{UserID: uuid.New()},
-	}
-
-	err := Apply(context.Background(), w, rec)
-	if !errors.Is(err, wantErr) {
-		t.Errorf("Apply with Propagate policy: got %v, want %v", err, wantErr)
-	}
-}
-
-func TestApply_Suppress(t *testing.T) {
-	t.Parallel()
-
-	w := &FailingWriter{Err: errors.New("db failure")}
-
-	rec := AuditRecord{
-		TenantID:      uuid.New(),
-		EntityName:    "finance_invoice",
-		Operation:     OperationCreate,
-		EventCategory: CategoryData, // → Suppress
-		Actor:         &def.Actor{UserID: uuid.New()},
-	}
-
-	// Error must be suppressed — Apply returns nil.
-	if err := Apply(context.Background(), w, rec); err != nil {
-		t.Errorf("Apply with Suppress policy: expected nil error, got %v", err)
-	}
-}
-
-func TestApply_NoError(t *testing.T) {
-	t.Parallel()
-
-	rec := AuditRecord{
-		TenantID:      uuid.New(),
-		EntityName:    "finance_invoice",
-		Operation:     OperationCreate,
-		EventCategory: CategoryAdmin,
-		Actor:         &def.Actor{UserID: uuid.New()},
-	}
-
-	rw := &RecordingWriter{}
-	if err := Apply(context.Background(), rw, rec); err != nil {
-		t.Errorf("Apply with no error: got %v", err)
-	}
-	if rw.Len() != 1 {
-		t.Errorf("Apply: expected 1 record written, got %d", rw.Len())
+	if err := Apply(context.Background(), failingWriter{err: nil}, AuditRecord{EventCategory: CategoryData}); err != nil {
+		t.Errorf("Apply = %v, want nil when the write succeeds", err)
 	}
 }

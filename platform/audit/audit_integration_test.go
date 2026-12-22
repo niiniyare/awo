@@ -12,6 +12,7 @@ package audit_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -390,39 +391,38 @@ func (e *errWriter) Write(_ context.Context, _ audit.AuditRecord) error {
 	return e.err
 }
 
-// TestFailurePolicy verifies that FailurePolicyPropagate is returned for ADMIN
-// and SECURITY categories, and FailurePolicySilentSuppress for others.
-func TestFailurePolicy(t *testing.T) {
-	cases := []struct {
-		cat      audit.EventCategory
-		expected audit.FailurePolicy
-	}{
-		{audit.CategoryAdmin, audit.FailurePolicyPropagate},
-		{audit.CategorySecurity, audit.FailurePolicyPropagate},
-		{audit.CategoryData, audit.FailurePolicySilentSuppress},
-		{audit.CategoryAuth, audit.FailurePolicySilentSuppress},
-		{audit.CategorySystem, audit.FailurePolicySilentSuppress},
-	}
-	for _, tc := range cases {
-		t.Run(string(tc.cat), func(t *testing.T) {
-			assert.Equal(t, tc.expected, audit.PolicyFor(tc.cat))
+// TestAuditFailureAlwaysPropagates replaces TestFailurePolicy, which asserted
+// that only ADMIN and SECURITY aborted the mutation. ADR-027 removed the
+// category-driven policy: every category propagates, so a failed audit write
+// can no longer leave a committed, unrecorded change behind.
+func TestAuditFailureAlwaysPropagates(t *testing.T) {
+	wantErr := errors.New("platform_audit_log unavailable")
+	for _, cat := range []audit.EventCategory{
+		audit.CategoryAdmin, audit.CategorySecurity, audit.CategoryData,
+		audit.CategoryAuth, audit.CategorySystem,
+	} {
+		t.Run(string(cat), func(t *testing.T) {
+			err := audit.Apply(context.Background(),
+				&errWriter{err: wantErr}, audit.AuditRecord{EventCategory: cat})
+			assert.ErrorIs(t, err, wantErr)
 		})
 	}
 }
 
-// TestApply_SuppressesNonCritical verifies that Apply returns nil for a
-// non-critical category even when the writer returns an error.
-func TestApply_SuppressesNonCritical(t *testing.T) {
+// TestApply_PropagatesNonCritical verifies that Apply returns the writer's
+// error for a category ADR-017 used to call non-critical. Under ADR-027 there
+// is no such category.
+func TestApply_PropagatesNonCritical(t *testing.T) {
 	w := &errWriter{err: fmt.Errorf("write failed")}
 	rec := audit.AuditRecord{
 		TenantID:      uuid.New(),
 		EntityName:    "x",
 		Operation:     audit.OperationCreate,
-		EventCategory: audit.CategoryData, // non-critical
+		EventCategory: audit.CategoryData,
 		SystemActor:   audit.SystemBootstrap,
 	}
 	err := audit.Apply(context.Background(), w, rec)
-	assert.NoError(t, err, "Apply must suppress errors for CategoryData")
+	assert.Error(t, err, "Apply must propagate errors for every category, CategoryData included")
 }
 
 // TestApply_PropagatesCritical verifies that Apply returns the error for ADMIN.

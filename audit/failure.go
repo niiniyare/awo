@@ -2,62 +2,29 @@ package audit
 
 import (
 	"context"
-	"log/slog"
 )
 
-// FailurePolicy determines whether an AuditWriter error propagates to the
-// caller (aborting the originating mutation) or is suppressed (logged and
-// metered, mutation proceeds).
+// Apply writes record through w and returns any error unmodified.
 //
-// ADR-017: ADMIN and SECURITY events propagate. All other categories suppress.
-type FailurePolicy int
-
-const (
-	// FailurePolicyPropagate returns the Write error to the caller.
-	// The caller must treat the error as fatal (roll back the transaction).
-	FailurePolicyPropagate FailurePolicy = iota
-
-	// FailurePolicySilentSuppress logs the error at WARN level and returns nil
-	// to the caller, allowing the originating mutation to succeed.
-	FailurePolicySilentSuppress
-)
-
-// PolicyFor returns the FailurePolicy for the given EventCategory.
+// # Why there is no policy here any more
 //
-// ADMIN and SECURITY → FailurePolicyPropagate.
-// All other categories → FailurePolicySilentSuppress.
-func PolicyFor(category EventCategory) FailurePolicy {
-	switch category {
-	case CategoryAdmin, CategorySecurity:
-		return FailurePolicyPropagate
-	default:
-		return FailurePolicySilentSuppress
-	}
-}
-
-// Apply calls w.Write(ctx, record). If Write returns an error, the failure
-// policy for record.EventCategory determines whether the error is returned or
-// suppressed. When suppressed, the error is logged at WARN level.
+// ADR-017 made this decision category-driven: ADMIN and SECURITY propagated
+// a write failure, everything else was logged and swallowed. Entity CRUD
+// defaults to CategoryData, so for every ordinary business entity a failed
+// audit write left the mutation committed and unrecorded — audit was
+// mandatory in the code path and optional in the outcome.
 //
-// Apply is the single call site that all framework integration points use to
-// execute an audit write with correct failure semantics.
+// ADR-027 removes the distinction: every audit failure rolls back the
+// mutation. Apply remains as the single call site every framework
+// integration point uses, so that there is one place to look for audit
+// failure semantics, but it no longer has a decision to make.
+//
+// Note that in-transaction audit writes already behaved this way by
+// accident: PostgreSQL aborts a transaction on any statement error, so the
+// suppressed error was followed by a failing outbox write or COMMIT. The
+// suppression was genuinely reachable only for writes taking the pool-backed
+// fallback path (standalone auth and security events), and the policy's real
+// effect was to make the guarantee unreadable from the code.
 func Apply(ctx context.Context, w AuditWriter, record AuditRecord) error {
-	err := w.Write(ctx, record)
-	if err == nil {
-		return nil
-	}
-
-	policy := PolicyFor(record.EventCategory)
-	if policy == FailurePolicyPropagate {
-		return err
-	}
-
-	// Suppress — log for observability, do not abort the mutation.
-	slog.WarnContext(ctx, "audit write suppressed",
-		"entity", record.EntityName,
-		"operation", string(record.Operation),
-		"category", string(record.EventCategory),
-		"error", err.Error(),
-	)
-	return nil
+	return w.Write(ctx, record)
 }

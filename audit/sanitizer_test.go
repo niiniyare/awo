@@ -40,7 +40,6 @@ func TestSanitizer_Strip_WithAdditionalFields(t *testing.T) {
 	const entityName = "test_sanitizer_entity"
 	Register(EntityAuditConfig{
 		EntityName:                entityName,
-		Enabled:                   true,
 		Category:                  CategoryData,
 		Severity:                  SeverityInfo,
 		AdditionalSensitiveFields: []string{"secret_key"},

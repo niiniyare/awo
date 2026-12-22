@@ -68,7 +68,6 @@ func TestSanitizer_Strip_AllFieldsRedacted(t *testing.T) {
 	const entityName = "test_strip_all_fields"
 	Register(EntityAuditConfig{
 		EntityName:                entityName,
-		Enabled:                   true,
 		Category:                  CategoryData,
 		Severity:                  SeverityInfo,
 		AdditionalSensitiveFields: []string{"field_a", "field_b"},
@@ -152,7 +151,6 @@ func TestSanitizer_RedactedSentinelString(t *testing.T) {
 	const entityName = "test_redacted_sentinel"
 	Register(EntityAuditConfig{
 		EntityName:                entityName,
-		Enabled:                   true,
 		Category:                  CategoryData,
 		Severity:                  SeverityInfo,
 		AdditionalSensitiveFields: []string{"token"},

@@ -306,7 +306,6 @@ func setupIdentityHarnessFor(
 		// applied. The flag-off path is covered separately.
 		audit.Register(audit.EntityAuditConfig{
 			EntityName: qualifiedName,
-			Enabled:    true,
 			Category:   audit.CategoryData,
 		})
 		auditWriter = audit.NewTransactionalWriter(

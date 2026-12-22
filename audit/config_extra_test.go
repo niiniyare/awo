@@ -37,9 +37,6 @@ func TestEntityAuditConfig_DefaultValues(t *testing.T) {
 	t.Parallel()
 
 	cfg := ConfigFor("default_values_entity_xyz_unique")
-	if !cfg.Enabled {
-		t.Error("default: Enabled must be true")
-	}
 	if cfg.Category != CategoryData {
 		t.Errorf("default: Category = %q, want %q", cfg.Category, CategoryData)
 	}
@@ -60,7 +57,6 @@ func TestEntityAuditConfig_ComplianceFlagsPreserved(t *testing.T) {
 	const entityName = "compliance_flags_entity_xyz"
 	Register(EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    true,
 		Category:   CategoryData,
 		Severity:   SeverityInfo,
 		ComplianceFlags: map[string]bool{

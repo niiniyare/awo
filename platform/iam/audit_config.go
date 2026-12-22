@@ -21,7 +21,6 @@ func init() {
 	// Human user — ADMIN category; password hash must never appear in audit.
 	audit.Register(audit.EntityAuditConfig{
 		EntityName:                "iam_user",
-		Enabled:                   true,
 		Category:                  audit.CategoryAdmin,
 		AdditionalSensitiveFields: []string{"password_hash", "totp_secret"},
 	})
@@ -29,14 +28,12 @@ func init() {
 	// User ↔ role assignment — ADMIN; role changes are high-impact.
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: "iam_user_role",
-		Enabled:    true,
 		Category:   audit.CategoryAdmin,
 	})
 
 	// Service account — ADMIN; machine principals are security-sensitive.
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: "iam_service_account",
-		Enabled:    true,
 		Category:   audit.CategoryAdmin,
 	})
 
@@ -44,7 +41,6 @@ func init() {
 	// CategorySecurity → failure propagates; no API token change may escape trail.
 	audit.Register(audit.EntityAuditConfig{
 		EntityName:                "iam_api_token",
-		Enabled:                   true,
 		Category:                  audit.CategorySecurity,
 		AdditionalSensitiveFields: []string{"token_hash", "token"},
 	})
@@ -52,14 +48,12 @@ func init() {
 	// Session SQL record — AUTH; best-effort (session already live in Redis).
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: "iam_session",
-		Enabled:    true,
 		Category:   audit.CategoryAuth,
 	})
 
 	// Login audit entity — AUTH; legacy table, audit best-effort.
 	audit.Register(audit.EntityAuditConfig{
 		EntityName: "iam_login_audit",
-		Enabled:    true,
 		Category:   audit.CategoryAuth,
 	})
 }

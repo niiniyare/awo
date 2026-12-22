@@ -9,9 +9,6 @@ func TestConfigFor_Default(t *testing.T) {
 
 	// Entity with no explicit registration gets default config.
 	cfg := ConfigFor("nonexistent_entity")
-	if !cfg.Enabled {
-		t.Error("default config: Enabled must be true")
-	}
 	if cfg.Category != CategoryData {
 		t.Errorf("default config: Category = %v, want %v", cfg.Category, CategoryData)
 	}
@@ -41,15 +38,11 @@ func TestRegister_And_ConfigFor(t *testing.T) {
 
 	Register(EntityAuditConfig{
 		EntityName: entityName,
-		Enabled:    false,
 		Category:   CategoryAdmin,
 		Severity:   SeverityCritical,
 	})
 
 	cfg := ConfigFor(entityName)
-	if cfg.Enabled {
-		t.Error("registered config: Enabled should be false")
-	}
 	if cfg.Category != CategoryAdmin {
 		t.Errorf("registered config: Category = %v, want %v", cfg.Category, CategoryAdmin)
 	}

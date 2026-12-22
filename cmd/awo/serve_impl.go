@@ -167,19 +167,8 @@ func startServer(cfg ServeConfig) error {
 	if wErr := auditScorer.Warm(ctx); wErr != nil {
 		slog.Warn("audit scorer warm failed; using defaults", "err", wErr)
 	}
-	auditFlagLoader := audit.FlagLoader(func(flagCtx context.Context) bool {
-		var value string
-		fErr := pool.QueryRow(
-			flagCtx,
-			"SELECT value FROM platform_audit_config WHERE key = 'feature.unified_audit.enabled'",
-		).Scan(&value)
-		if fErr != nil {
-			return false
-		}
-		return value == "true"
-	})
-	auditWriter := audit.NewTransactionalWriter(contrib.NewPoolQuerier(pool), auditSanitizer, auditScorer).
-		WithFlagLoader(auditFlagLoader)
+	// No flag loader: ADR-027 made audit unconditional.
+	auditWriter := audit.NewTransactionalWriter(contrib.NewPoolQuerier(pool), auditSanitizer, auditScorer)
 
 	// IAM.
 	sessions := contribredis.NewSessionStore(result.Redis)

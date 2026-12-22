@@ -350,17 +350,12 @@ func (p *Pipeline) RunAfterDelete(ctx context.Context, record *def.EntityRecord)
 // propagate the error (causing the transaction to roll back); all other
 // categories suppress the error (mutation succeeds, failure is logged).
 func (p *Pipeline) RunAuditRecord(ctx context.Context, record *def.EntityRecord, before, after map[string]any) error {
-	// Check EntitySchema.AllowAudit first (ADR-023). This is the compile-time
-	// opt-out set via DisableAudit: true on the definition struct. It takes
-	// precedence over the audit.EntityAuditConfig registry.
-	if es, err := p.lookupSchema(record.EntityName); err == nil && !es.AllowAudit {
-		return nil
-	}
-
+	// No opt-out is consulted here. ADR-027 removed all three that used to
+	// stand between a mutation and its audit record — EntitySchema.AllowAudit
+	// (compiled from DisableAudit), EntityAuditConfig.Enabled, and the
+	// feature.unified_audit.enabled flag inside the writer. ConfigFor still
+	// supplies Category, Severity and the compliance flags.
 	cfg := audit.ConfigFor(record.EntityName)
-	if !cfg.Enabled {
-		return nil
-	}
 
 	rec := audit.AuditRecord{
 		TenantID:      record.TenantID,

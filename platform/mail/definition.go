@@ -29,12 +29,11 @@ import (
 // RecordDefinition is the platform_mail_record entity.
 // Each record represents one outbound email, queued or sent.
 var RecordDefinition = def.SystemDefinition{
-	Name:         "mail_record",
-	Module:       "platform",
-	Label:        "Mail Record",
-	LabelPlural:  "Mail Records",
-	Description:  "Durable log of every outbound email queued or sent by the platform.",
-	DisableAudit: true, // mail records are themselves an audit trail
+	Name:        "mail_record",
+	Module:      "platform",
+	Label:       "Mail Record",
+	LabelPlural: "Mail Records",
+	Description: "Durable log of every outbound email queued or sent by the platform.",
 
 	Fields: []def.FieldDef{
 		{

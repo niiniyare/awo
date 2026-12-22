@@ -63,7 +63,7 @@ func setupMultiConnPGService(t *testing.T, entityName string) (svc *service.Enti
 	if def.Lookup(entityName) == nil {
 		def.Register(d)
 	}
-	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Category: audit.CategoryData})
 
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(concPool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)

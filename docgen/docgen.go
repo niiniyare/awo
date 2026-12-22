@@ -221,12 +221,11 @@ func renderEntity(es *compiler.EntitySchema, schema *compiler.CompiledSchema) (s
 	}
 
 	// Audit behavior
+	// Audit is unconditional (ADR-027): there is no longer a disabled branch
+	// to document, because no definition field, registry entry or flag can
+	// switch it off.
 	b.WriteString("## Audit Behavior\n\n")
-	if es.AllowAudit {
-		b.WriteString("Audit logging is **enabled**. Framework writes an `platform_audit_log` record for every Create, Update, and Delete operation. Sensitive fields are redacted before the audit record is written.\n\n")
-	} else {
-		b.WriteString("Audit logging is **disabled** (`DisableAudit: true`). This entity is either itself an audit trail or has prohibitive write volume.\n\n")
-	}
+	b.WriteString("Audit logging is **always on**. The framework writes a `platform_audit_log` record for every Create, Update, and Delete operation, and a failed audit write rolls the mutation back. Sensitive fields are redacted before the audit record is written.\n\n")
 
 	// API endpoints
 	b.WriteString("## API Endpoints\n\n")

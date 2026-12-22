@@ -41,7 +41,6 @@ func BenchmarkSanitizer_Strip_WithSensitive(b *testing.B) {
 	const entityName = "bench_entity_sensitive_fields"
 	Register(EntityAuditConfig{
 		EntityName:                entityName,
-		Enabled:                   true,
 		Category:                  CategoryData,
 		Severity:                  SeverityInfo,
 		AdditionalSensitiveFields: []string{"password", "api_key", "secret_token"},

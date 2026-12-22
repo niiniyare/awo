@@ -133,7 +133,7 @@ GRANT SELECT, UPDATE ON platform_tenant TO awo_app;
 	if def.Lookup(wfEntityName) == nil {
 		def.Register(d)
 	}
-	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Category: audit.CategoryData})
 
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)
@@ -269,7 +269,7 @@ func TestEntityService_PG_Create_ValidationFailure_NoWorkflowIntent(t *testing.T
 	es := schema.ByName[entityName]
 	require.NotNil(t, es)
 
-	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: entityName, Category: audit.CategoryData})
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)
 	repo := contribpgx.NewRepository(pool, es)
@@ -319,7 +319,7 @@ func TestEntityService_PG_Create_WorkflowIntentPublishFailure_RollsBackMutationA
 	if def.Lookup(wfEntityName) == nil {
 		def.Register(d)
 	}
-	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Category: audit.CategoryData})
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)
 	repo := contribpgx.NewRepository(pool, es)
@@ -402,7 +402,7 @@ func TestEntityService_PG_CreateBatch_Rollback_RemovesWorkflowIntents(t *testing
 	if def.Lookup(wfEntityName) == nil {
 		def.Register(d)
 	}
-	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Enabled: true, Category: audit.CategoryData})
+	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Category: audit.CategoryData})
 	auditWriter := audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool))
 	pipeline := runtime.NewPipeline(schema, auditWriter)
 	repo := contribpgx.NewRepository(pool, es)

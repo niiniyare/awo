@@ -139,7 +139,7 @@ VALUES ('%s','%s','%s', 4242.00, 'other', 'approved', '%s');`,
 	}}
 
 	audit.Register(audit.EntityAuditConfig{
-		EntityName: "business_expense", Enabled: true, Category: audit.CategoryData,
+		EntityName: "business_expense", Category: audit.CategoryData,
 	})
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
