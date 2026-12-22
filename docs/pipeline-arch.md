@@ -1,5 +1,18 @@
 # Operation Pipeline Specification
 
+> **NOT ADOPTED — superseded, retired 2026-12-22.**
+>
+> This specification describes the Operation Pipeline (`platform/operation`,
+> `examples/orderdemo`), which was removed in K0-2. Its dependency-graph step
+> planner, named facts between steps, reserve/compensate phases and
+> `platform_operation*` journal tables are explicitly out of scope for the
+> kernel. Its migration was never applied to any database.
+>
+> The adopted design is [`design/kernel-composition.md`](design/kernel-composition.md):
+> one executor, one transaction per action, controls / contributions /
+> consumers. This file is kept for the reasoning it records, not as a plan.
+> The preserved code is on branch `archive/operation-pipeline`.
+
 ```
 Category:  Design Specification
 Status:    Draft 2

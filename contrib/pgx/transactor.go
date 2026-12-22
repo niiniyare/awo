@@ -7,8 +7,9 @@ import (
 )
 
 // Transactor is the write transaction boundary for platform services that own
-// tables of their own rather than registered entities — the Operation
-// Pipeline's executor being the first (platform/operation.Transactor).
+// tables of their own rather than registered entities. The kernel action
+// executor is its intended consumer: it owns the idempotency and approval
+// tables, which belong to no entity schema.
 //
 // # Why this exists
 //
