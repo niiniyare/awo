@@ -153,6 +153,13 @@ func TestResolveServeSecurityMode_PolicyMatrix(t *testing.T) {
 		{"development secure", "development", "false", false, false},
 		{"development insecure", "development", "true", false, true},
 		{"development bad value", "development", "sure", true, false},
+		// Any environment that is not literally "development" must refuse the
+		// flag. These two cover the cases a deployment is most likely to hit:
+		// a named non-production environment that is still not a developer's
+		// machine, and a correctly-named production environment that differs
+		// only in case.
+		{"staging with insecure requested", "staging", "true", true, false},
+		{"uppercase production with insecure requested", "PRODUCTION", "true", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode, err := resolveServeSecurityMode(envMap(map[string]string{

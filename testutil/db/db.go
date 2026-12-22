@@ -85,6 +85,13 @@ GRANT %s TO CURRENT_USER;
 		rootPool.Close()
 		t.Fatalf("db.SetupTestDB: ensure role %q: %v", AppRole, err)
 	}
+	// The CREATE ROLE above runs only when the role is absent, so a
+	// pre-existing AppRole carrying SUPERUSER or BYPASSRLS would be adopted
+	// as-is and silently disable RLS for every test in the suite.
+	if err := AssertRoleEnforcesRLS(ctx, rootPool, AppRole); err != nil {
+		rootPool.Close()
+		t.Fatalf("db.SetupTestDB: %v", err)
+	}
 
 	schemaName := "test_" + strings.ReplaceAll(uuid.New().String(), "-", "")
 	if _, err := rootPool.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA %q AUTHORIZATION CURRENT_USER`, schemaName)); err != nil {
@@ -195,6 +202,81 @@ func TryActivateTenant(pool *pgxpool.Pool, tenantID uuid.UUID) error {
 	if _, err := q.ExecSQL(context.Background(),
 		fmt.Sprintf("SET ROLE %s", AppRole)); err != nil {
 		return fmt.Errorf("SET ROLE %s: %w", AppRole, err)
+	}
+	// The role switch is the whole point of this call: everything after it is
+	// supposed to be subject to RLS. Verify that it actually is, rather than
+	// trusting that AppRole still has the attributes SetupTestDB gave it.
+	if err := AssertRLSEnforcingRole(context.Background(), pool); err != nil {
+		return err
+	}
+	return nil
+}
+
+// AssertRLSEnforcingRole returns an error when the session's current role is
+// able to bypass row-level security.
+//
+// # Why this exists
+//
+// A PostgreSQL superuser ignores every RLS policy, and FORCE ROW LEVEL
+// SECURITY does not change that — FORCE closes the separate loophole where a
+// table's *owner* is exempt. A role holding BYPASSRLS is exempt the same way
+// without being a superuser at all. Either way, a cross-tenant test running
+// as such a role returns the result the test expects whether or not the
+// policy it claims to prove exists, so the suite reports isolation as working
+// in exactly the case where it is not.
+//
+// That failure is silent and total, which is why this is an error rather than
+// a warning: the harness refuses to let a tenant-isolation assertion run on a
+// session that cannot observe RLS at all.
+//
+// The check reads the session's *current* role, so it is meaningful only
+// after the SET ROLE in [TryActivateTenant]. Before that the session is still
+// the schema-owning role, which is normally a superuser — see
+// [AssertRoleEnforcesRLS] for the check on AppRole's own attributes, which
+// SetupTestDB applies up front.
+func AssertRLSEnforcingRole(ctx context.Context, pool *pgxpool.Pool) error {
+	var name string
+	var isSuper, bypassRLS bool
+	if err := pool.QueryRow(ctx,
+		`SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`,
+	).Scan(&name, &isSuper, &bypassRLS); err != nil {
+		return fmt.Errorf("db.AssertRLSEnforcingRole: read role privileges: %w", err)
+	}
+	switch {
+	case isSuper:
+		return fmt.Errorf("db.AssertRLSEnforcingRole: session role %q is a superuser and "+
+			"bypasses every row-level security policy — a tenant-isolation test running as "+
+			"this role would pass whether or not the policy exists; run as %s instead", name, AppRole)
+	case bypassRLS:
+		return fmt.Errorf("db.AssertRLSEnforcingRole: session role %q holds BYPASSRLS and "+
+			"bypasses every row-level security policy — a tenant-isolation test running as "+
+			"this role would pass whether or not the policy exists; revoke it with "+
+			"ALTER ROLE %s NOBYPASSRLS", name, name)
+	}
+	return nil
+}
+
+// AssertRoleEnforcesRLS is AssertRLSEnforcingRole for a named role rather than
+// the current session. SetupTestDB applies it to AppRole, because the
+// CREATE ROLE there runs only when the role is absent: a pre-existing
+// "awo_app" carrying SUPERUSER or BYPASSRLS — granted by hand, or left behind
+// by another project on the same server — would otherwise be adopted silently
+// and disable RLS for the entire suite.
+func AssertRoleEnforcesRLS(ctx context.Context, pool *pgxpool.Pool, role string) error {
+	var isSuper, bypassRLS bool
+	if err := pool.QueryRow(ctx,
+		`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = $1`, role,
+	).Scan(&isSuper, &bypassRLS); err != nil {
+		return fmt.Errorf("db.AssertRoleEnforcesRLS: read privileges of role %q: %w", role, err)
+	}
+	if isSuper || bypassRLS {
+		attr := "BYPASSRLS"
+		if isSuper {
+			attr = "SUPERUSER"
+		}
+		return fmt.Errorf("db.AssertRoleEnforcesRLS: role %q has %s, so it bypasses every "+
+			"row-level security policy; every tenant-isolation test in this suite would pass "+
+			"for the wrong reason. Fix with: ALTER ROLE %s NOSUPERUSER NOBYPASSRLS", role, attr, role)
 	}
 	return nil
 }
