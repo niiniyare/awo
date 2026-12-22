@@ -25,24 +25,25 @@ This document is the canonical record of all architectural decisions (ADRs) for 
 | ADR-006 | SDUI: WidgetTree IR required; no direct amis JSON emission | Frozen |
 | ADR-007 | Workflow dispatch: durable `workflow_outbox` table | Frozen |
 | ADR-008 | Event outbox: `event_outbox` schema is the public contract | Frozen |
-| ADR-009 | Idempotency: `X-Idempotency-Key` header + Redis 24h cache | Frozen |
+| ADR-009 | Idempotency: `X-Idempotency-Key` header + Redis 24h cache | Superseded by ADR-027 |
 | ADR-010 | Hook recursion on same entity = runtime panic | Frozen |
 | ADR-011 | Compiler output: `CasbinPolicies` renamed to `CapabilityGrants` | Frozen |
 | ADR-012 | Organization hierarchy: deferred to v1.1 | Frozen |
 | ADR-013 | Transaction ownership: driver (`contrib/pgx`) owns and manages TX | Frozen |
 | ADR-014 | Audit integration: pipeline AUDIT RECORD stage via `AuditWriter`; no repository wrapper | Frozen |
 | ADR-015 | Unified actor model: `def.Actor` is the single actor type; no parallel audit actor | Frozen |
-| ADR-016 | Audit configuration: `EntityAuditConfig` registry in `awo/audit`; no `def` modification | Frozen |
-| ADR-017 | Audit failure policy: category-driven; ADMIN/SECURITY propagate; others suppress+log+meter | Frozen |
+| ADR-016 | Audit configuration: `EntityAuditConfig` registry in `awo/audit`; no `def` modification | Frozen (amended ADR-027: `Enabled` removed) |
+| ADR-017 | Audit failure policy: category-driven; ADMIN/SECURITY propagate; others suppress+log+meter | Superseded by ADR-027 |
 | ADR-018 | Audit storage: `platform_audit_log`, monthly range partitions, no RLS, global table | Frozen |
 | ADR-019 | Dual audit elimination: unified `platform_audit_log` supersedes `iam_audit_log` + SQL triggers | Frozen |
 | ADR-020 | Audit partition maintenance: pg_cron extension; no application-layer scheduler | Frozen |
 | ADR-021 | Session.Metadata: extensible map for framework-reserved context keys | Active |
 | ADR-022 | EntityScope: 5-level data isolation enum on EntityDefinition | Active |
-| ADR-023 | AllowAudit: opt-out bool on EntityDefinition supersedes ADR-016 audit.Register pattern for disable | Active |
+| ADR-023 | AllowAudit: opt-out bool on EntityDefinition supersedes ADR-016 audit.Register pattern for disable | Superseded by ADR-027 |
 | ADR-024 | SessionValidator interface: decouples auth middleware from IAM concrete type | Active |
 | ADR-025 | Transactional events and workflow durability: unified `events_outbox` table; supersedes ADR-007/ADR-008 in part | Proposed |
 | ADR-026 | Frontend source of truth: `web/dist/index.html` is the maintained source (not Vite-generated); AMIS `6.7.0` (CDN) is the ratified runtime version | Active |
+| ADR-027 | Audit is unconditional (every failure rolls back; no disable switch); idempotency moves to PostgreSQL; supersedes ADR-009/017/023 | Active |
 
 ---
 
@@ -242,6 +243,8 @@ status; until then, this entry remains the formally frozen decision on record.
 
 ## ADR-009: Idempotency Keys
 
+> **Superseded by ADR-027.** Idempotency records move from Redis to PostgreSQL, claimed inside the mutation transaction with a request hash. The `X-Idempotency-Key` header and the 24-hour retention are unchanged.
+
 **Decision:** The framework provides server-side idempotency for POST and PATCH operations via the `X-Idempotency-Key` HTTP header. Redis stores: `idempotency_cache:{tenant_id}:{key}` → `IdempotencyRecord{StatusCode, Body, CompletedAt}`. TTL: 24 hours.
 
 On cache hit: return cached response; do not invoke the handler. Response includes `X-Idempotency-Replay: true`.
@@ -415,6 +418,8 @@ The `audit.RiskScorer` reads sensitivity configuration from both `def.FieldDef.S
 
 ## ADR-017: Audit Failure Policy
 
+> **Superseded by ADR-027.** Every audit failure now rolls back the mutation, in every category. The category-driven policy below no longer applies.
+
 **Decision:** Whether an audit write failure propagates (aborts the originating mutation) or is suppressed (logged, metered, but mutation proceeds) is determined by the event category of the audit record.
 
 | Category | Failure Policy | Rationale |
@@ -540,6 +545,8 @@ const (
 
 ## ADR-023: DisableAudit on def Structs
 
+> **Superseded by ADR-027.** `DisableAudit` is removed from both definition structs. Only an entity profile may excuse audit.
+
 **Decision:** `SystemDefinition.DisableAudit bool` and `CustomDefinition.DisableAudit bool` fields are added to the frozen structs as the canonical opt-out mechanism. ADR-016's `audit.Register(EntityAuditConfig{Enabled: false})` pattern remains valid but `DisableAudit: true` is preferred for entities that are high-frequency by design.
 
 **Rationale:** Requiring a separate `audit.Register()` call for structural opt-outs (not runtime config) creates split config: the entity definition says nothing about audit, but a separate init() call controls it. The bool field co-locates the intent.
@@ -597,6 +604,47 @@ The `api/middleware` auth middleware depends on `auth.SessionValidator`, not `*i
 **Consequence:** `web/vite.config.js`'s `build.outDir: "dist"` remains configured as-is (the source tree isn't deleted), but `web/package.json`'s `"build"` script is guarded to refuse to run, preventing it from ever overwriting the maintained source. `docs/10-sdui/AMIS_RENDERER_SPEC.md` §9 is corrected to describe the real `6.7.0`/CDN/`web/dist/index.html` ownership in place of the stale "pinned to `web/sdk/`" claim. This decision does not touch ADR-006: the backend `sdui/amis` renderer remains fully decoupled from any specific AMIS SDK version (its own `RendererVersion` constant is a schema-format version, not an SDK version) — ADR-026 is a frontend-packaging decision about which file is authoritative and which SDK build it loads, not a change to the WidgetTree IR/renderer abstraction boundary ADR-006 established.
 
 **Tracked as:** `tasks.md` **R.18**; findings register **§B.18**.
+
+---
+
+## ADR-027: Audit Is Unconditional; Idempotency Moves to PostgreSQL
+
+**Status:** Active. Supersedes ADR-017 and ADR-023 in full, supersedes ADR-009, and amends the `audit.EntityAuditConfig` contract established by ADR-016.
+
+**Context:** ADR-005 made audit a mandatory pipeline stage. Three mechanisms added since then each made it optional again, independently of one another:
+
+1. A `feature.unified_audit.enabled` row in `platform_audit_config`, read once per process through `audit.FlagLoader` and cached for the process lifetime. Both production loaders returned `false` on *any* query error — a statement timeout or a permission blip silently disabled auditing until restart, and one of the two logged nothing at all.
+2. `DisableAudit: true` on the definition structs (ADR-023), compiled to `EntitySchema.AllowAudit` and checked before the audit write.
+3. `EntityAuditConfig.Enabled` (ADR-016), checked immediately after.
+
+ADR-017 added a fourth gap: only `ADMIN` and `SECURITY` categories propagated a write failure. The default category for entity CRUD is `DATA`, so for every business entity an audit write failure was logged at WARN and the mutation committed anyway. "Audit is mandatory" was therefore true only of the code path, never of the outcome.
+
+Separately, ADR-009 placed idempotency records in Redis. A Redis key cannot be claimed inside the PostgreSQL transaction that performs the mutation, so the claim and the mutation can disagree under failure: the key is recorded and the mutation rolls back, or the mutation commits and the key write fails. The kernel executor introduced in K1 requires the claim and the mutation to succeed or fail together.
+
+**Decision:**
+
+1. **Every audit failure rolls back the mutation, in every category.** `audit.Apply` returns the writer's error unconditionally. `FailurePolicySilentSuppress` and the category-to-policy mapping are removed; `FailurePolicy` and `PolicyFor` cease to exist as decision points.
+2. **No switch may disable audit.** Removed: the `feature.unified_audit.enabled` flag and both `FlagLoader` call sites, `audit.FlagLoader` and `TransactionalWriter`'s flag fields, `SystemDefinition.DisableAudit`, `CustomDefinition.DisableAudit`, and `EntityAuditConfig.Enabled`.
+3. **Only an entity's profile may excuse audit.** Once profiles land (K1), `Operational` is opt-in and `Internal` is exempt; every other profile is mandatory. An entity without a profile — the migration state — is audited. No flag, setting, module option or subscription order can change this.
+4. **`EntityAuditConfig` keeps `Category` and `SensitiveFields`.** Category still classifies an event for retention, risk scoring and query; it no longer decides whether a failure is tolerated. Sensitive-field configuration is unchanged and remains the redaction contract.
+5. **`EntityDefinition.AllowAudit()` is retained as a frozen-contract method and returns a constant `true`.** The interface is frozen; removing the method would break every implementer. It stops being a decision input and is scheduled to become profile-derived in K1.
+6. **Idempotency keys live in PostgreSQL** (implemented in K1, not in K0). The record is claimed inside the same transaction as the mutation, carries a hash of the request so that a repeated key with a different body is refused rather than replayed, is retained 24 hours, and is still supplied by the client through the `X-Idempotency-Key` header. Redis is no longer in the idempotency path, so a Redis outage no longer forces a 503 on every mutation.
+
+**Rejected:**
+
+- *Keeping ADR-017's category policy and merely flipping `DATA` to propagate.* The categories would then all behave identically, leaving a configuration surface that reads as though audit were negotiable.
+- *Keeping `DisableAudit` for high-volume internal entities.* That is exactly what the `Internal` and `Operational` profiles express, declared once as the entity's meaning rather than as an audit-specific escape hatch. Until profiles exist, high-volume entities are audited; the volume consequence is accepted deliberately.
+- *A production-only override (`AWO_ENV`-gated) for audit.* An audit switch that exists at all is one misconfiguration away from being on in production.
+- *Leaving idempotency in Redis and reconciling asynchronously.* Reconciliation cannot distinguish a lost claim from a rolled-back mutation after the fact; the transaction can.
+
+**Consequence:**
+
+- Audit table availability becomes a hard dependency of every mutation. If `platform_audit_log` is unwritable, mutations fail. This is the intended trade: ADR-018's partitioning and `pg_cron` maintenance (ADR-020) exist to keep it writable, and a missing future partition is now an outage rather than a silent compliance gap.
+- Audit volume rises for entities that previously opted out, `iam_session` included, until profiles are introduced in K1.
+- ADR-016's registry API survives with a smaller surface: `Category` and `SensitiveFields` only.
+- ADR-009's Redis cache and its fail-closed 503 are withdrawn; the replacement is specified here and built in K1.
+
+**Tracked as:** K0-4 (audit), K1 (profiles and idempotency), `docs/design/kernel-composition.md`.
 
 ---
 
