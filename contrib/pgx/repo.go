@@ -500,16 +500,47 @@ func (r *Repository) updateSystem(ctx context.Context, db execer, id uuid.UUID, 
 	if len(sets) == 0 {
 		// Nothing left to set (e.g. a no-op Data-less Update on a table with
 		// no updated_at to bump) — avoid emitting "UPDATE t SET WHERE ...".
+		//
+		// A stale expectation is still refused here. Returning the current
+		// record would report success against a version the caller no longer
+		// holds, which is the one answer optimistic concurrency must never
+		// give, however little the statement would have changed.
+		if input.ExpectedRowVersion != nil {
+			cur, err := r.getWithDB(ctx, db, id)
+			if err != nil {
+				return nil, err
+			}
+			if cur.RowVersion != *input.ExpectedRowVersion {
+				return nil, &runtime.ConflictError{
+					EntityName: r.schema.TableName,
+					ID:         id.String(),
+					Expected:   *input.ExpectedRowVersion,
+					Actual:     cur.RowVersion,
+				}
+			}
+			return cur, nil
+		}
 		return r.getWithDB(ctx, db, id)
 	}
+	// Always bump the token, so a concurrent reader's expectation goes stale
+	// the moment this row changes — whether or not THIS caller asked for a
+	// check. An update that skipped the increment would let the next writer
+	// succeed against a version that no longer describes the row.
+	sets = append(sets, `"row_version" = "row_version" + 1`)
+
 	args = append(args, id)
-	sql := fmt.Sprintf(`UPDATE "%s" SET %s WHERE "id" = $%d`, r.schema.TableName, strings.Join(sets, ", "), len(args))
+	where := fmt.Sprintf(`"id" = $%d`, len(args))
+	if input.ExpectedRowVersion != nil {
+		args = append(args, *input.ExpectedRowVersion)
+		where += fmt.Sprintf(` AND "row_version" = $%d`, len(args))
+	}
+	sql := fmt.Sprintf(`UPDATE "%s" SET %s WHERE %s`, r.schema.TableName, strings.Join(sets, ", "), where)
 	tag, err := db.Exec(ctx, sql, args...)
 	if err != nil {
 		return nil, dberr.Parse(err, r.schema.TableName+".Update")
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, &runtime.NotFoundError{EntityName: r.schema.TableName, ID: id.String()}
+		return nil, r.explainNoMatch(ctx, db, id, input.ExpectedRowVersion, "Update")
 	}
 	return r.getWithDB(ctx, db, id)
 }
@@ -581,29 +612,72 @@ func (r *Repository) updateCustom(ctx context.Context, db execer, id uuid.UUID, 
 	if err != nil {
 		return nil, fmt.Errorf("%s.Update: marshal patch: %w", r.schema.TableName, err)
 	}
-	sql := fmt.Sprintf(`UPDATE "%s" SET "data" = "data" || $1, "updated_at" = $2 WHERE "id" = $3`, r.schema.TableName)
-	tag, err := db.Exec(ctx, sql, patchJSON, now, id)
+	args := []any{patchJSON, now, id}
+	sql := fmt.Sprintf(
+		`UPDATE "%s" SET "data" = "data" || $1, "updated_at" = $2, "row_version" = "row_version" + 1 WHERE "id" = $3`,
+		r.schema.TableName)
+	if input.ExpectedRowVersion != nil {
+		args = append(args, *input.ExpectedRowVersion)
+		sql += ` AND "row_version" = $4`
+	}
+	tag, err := db.Exec(ctx, sql, args...)
 	if err != nil {
 		return nil, dberr.Parse(err, r.schema.TableName+".Update")
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, &runtime.NotFoundError{EntityName: r.schema.TableName, ID: id.String()}
+		return nil, r.explainNoMatch(ctx, db, id, input.ExpectedRowVersion, "Update")
 	}
 	return r.getWithDB(ctx, db, id)
 }
 
 // Delete removes a record by ID.
-func (r *Repository) Delete(ctx context.Context, id uuid.UUID) error {
+func (r *Repository) Delete(ctx context.Context, id uuid.UUID, expectedRowVersion *int64) error {
 	conn := connFromContext(ctx, r.pool)
+	args := []any{id}
 	sql := fmt.Sprintf(`DELETE FROM "%s" WHERE "id" = $1`, r.schema.TableName)
-	tag, err := conn.db().Exec(ctx, sql, id)
+	if expectedRowVersion != nil {
+		args = append(args, *expectedRowVersion)
+		sql += ` AND "row_version" = $2`
+	}
+	tag, err := conn.db().Exec(ctx, sql, args...)
 	if err != nil {
 		return dberr.Parse(err, r.schema.TableName+".Delete")
 	}
 	if tag.RowsAffected() == 0 {
-		return &runtime.NotFoundError{EntityName: r.schema.TableName, ID: id.String()}
+		return r.explainNoMatch(ctx, conn.db(), id, expectedRowVersion, "Delete")
 	}
 	return nil
+}
+
+// explainNoMatch turns "the statement matched no rows" into the error that
+// says why, which the two cases need to be told apart for: a conflict is
+// retryable after re-reading, a missing record is not. Reporting a conflict
+// as 404 would tell someone editing a live record that it had been deleted.
+//
+// The extra SELECT runs only on the failure path, inside the same
+// transaction, so it sees the row as the failed statement saw it.
+func (r *Repository) explainNoMatch(
+	ctx context.Context, db execer, id uuid.UUID, expected *int64, op string,
+) error {
+	notFound := &runtime.NotFoundError{EntityName: r.schema.TableName, ID: id.String()}
+	if expected == nil {
+		return notFound
+	}
+	var actual int64
+	err := db.QueryRow(ctx,
+		fmt.Sprintf(`SELECT "row_version" FROM "%s" WHERE "id" = $1`, r.schema.TableName), id,
+	).Scan(&actual)
+	if err != nil {
+		// No row (or unreadable under RLS): absent, as far as this caller is
+		// concerned. Never report a conflict we cannot evidence.
+		return notFound
+	}
+	return &runtime.ConflictError{
+		EntityName: r.schema.TableName,
+		ID:         id.String(),
+		Expected:   *expected,
+		Actual:     actual,
+	}
 }
 
 // BulkCreate inserts multiple records atomically using a single pgx.Batch round
@@ -820,7 +894,12 @@ func (r *Repository) bulkUpdateInTx(ctx context.Context, f *filter.Filter, patch
 	now := time.Now().UTC()
 
 	if r.schema.IsSystem {
-		sets := []string{`"updated_at" = $1`}
+		// BulkUpdate carries no per-row expectation — a filter-driven sweep
+		// has not read any particular row — so it skips the check but still
+		// increments, which is what keeps a concurrent single-row writer's
+		// expectation from surviving a sweep that changed the row underneath
+		// it (K0-5).
+		sets := []string{`"updated_at" = $1`, `"row_version" = "row_version" + 1`}
 		args := []any{now}
 		for field, val := range patch.Set {
 			if err := r.checkWritableField(field); err != nil {
@@ -853,7 +932,10 @@ func (r *Repository) bulkUpdateInTx(ctx context.Context, f *filter.Filter, patch
 	args := []any{patchJSON, now}
 	shiftedClause := shiftParams(where.Clause, 2)
 	args = append(args, where.Args...)
-	sql := fmt.Sprintf(`UPDATE "%s" SET "data" = "data" || $1, "updated_at" = $2`, r.schema.TableName)
+	// Increments without checking, for the same reason as the system branch.
+	sql := fmt.Sprintf(
+		`UPDATE "%s" SET "data" = "data" || $1, "updated_at" = $2, "row_version" = "row_version" + 1`,
+		r.schema.TableName)
 	if shiftedClause != "" {
 		sql += ` WHERE ` + shiftedClause
 	}
@@ -1126,6 +1208,10 @@ func (r *Repository) systemColumnsAndScanner() (string, func(rowScanner) (*def.E
 	if hasUpdatedAt {
 		colExprs = append(colExprs, fmt.Sprintf(`"%s"."updated_at"`, table))
 	}
+	// row_version is on every entity table (migration/rowversion), so it is
+	// read unconditionally: a caller cannot echo back an expectation it was
+	// never given.
+	colExprs = append(colExprs, fmt.Sprintf(`"%s"."row_version"`, table))
 	for _, name := range fieldNames {
 		colExprs = append(colExprs, fmt.Sprintf(`"%s"."%s"`, table, name))
 	}
@@ -1147,6 +1233,7 @@ func (r *Repository) systemColumnsAndScanner() (string, func(rowScanner) (*def.E
 		if hasUpdatedAt {
 			dest = append(dest, &rec.UpdatedAt)
 		}
+		dest = append(dest, &rec.RowVersion)
 
 		// R.8/§B.9: a generic `var v any` destination makes pgx/v5 decode a
 		// uuid column as [16]byte, which encoding/json then marshals as 16
@@ -1219,13 +1306,13 @@ func (r *Repository) systemColumnsAndScanner() (string, func(rowScanner) (*def.E
 func (r *Repository) customColumnsAndScanner() (string, func(rowScanner) (*def.EntityRecord, error)) {
 	table := r.schema.TableName
 	cols := fmt.Sprintf(
-		`"%s"."id", "%s"."tenant_id", "%s"."data", "%s"."created_at", "%s"."updated_at"`,
-		table, table, table, table, table,
+		`"%s"."id", "%s"."tenant_id", "%s"."data", "%s"."created_at", "%s"."updated_at", "%s"."row_version"`,
+		table, table, table, table, table, table,
 	)
 	scan := func(row rowScanner) (*def.EntityRecord, error) {
 		rec := &def.EntityRecord{EntityName: table}
 		var dataRaw []byte
-		if err := row.Scan(&rec.ID, &rec.TenantID, &dataRaw, &rec.CreatedAt, &rec.UpdatedAt); err != nil {
+		if err := row.Scan(&rec.ID, &rec.TenantID, &dataRaw, &rec.CreatedAt, &rec.UpdatedAt, &rec.RowVersion); err != nil {
 			return nil, err
 		}
 		if len(dataRaw) > 0 {

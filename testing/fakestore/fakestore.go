@@ -245,7 +245,7 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, input driver.UpdateInp
 }
 
 // Delete removes a record.
-func (s *Store) Delete(ctx context.Context, id uuid.UUID) error {
+func (s *Store) Delete(ctx context.Context, id uuid.UUID, _ *int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.records[id]; !ok {

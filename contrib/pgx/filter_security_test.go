@@ -267,7 +267,7 @@ func TestFilterSecurity_Delete_CannotCrossTenant(t *testing.T) {
 
 	testdb.ActivateTenant(t, pool, tenantB)
 	ctxB := testdb.WithTenant(context.Background(), tenantB)
-	delErr := repo.Delete(ctxB, rec.ID)
+	delErr := repo.Delete(ctxB, rec.ID, nil)
 	require.Error(t, delErr, "deleting another tenant's record by ID must fail, not silently succeed")
 
 	// Confirm as superuser that the row still exists.

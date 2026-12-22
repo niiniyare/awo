@@ -1,0 +1,17 @@
+ALTER TABLE business_expense              DROP COLUMN IF EXISTS row_version;
+ALTER TABLE iam_api_token                 DROP COLUMN IF EXISTS row_version;
+ALTER TABLE iam_login_audit               DROP COLUMN IF EXISTS row_version;
+ALTER TABLE iam_service_account           DROP COLUMN IF EXISTS row_version;
+ALTER TABLE iam_session                   DROP COLUMN IF EXISTS row_version;
+ALTER TABLE iam_user                      DROP COLUMN IF EXISTS row_version;
+ALTER TABLE iam_user_role                 DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_custom_field         DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_feature_flag         DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_flag_tenant_override DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_module               DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_org_assignment       DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_org_type             DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_organization         DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_setting              DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_tenant               DROP COLUMN IF EXISTS row_version;
+ALTER TABLE platform_tenant_module        DROP COLUMN IF EXISTS row_version;

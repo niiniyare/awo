@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS business_fieldperm (
     secret_token  varchar(100),
     external_ref  varchar(50),
     internal_note varchar(100),
-    custom_fields jsonb       NOT NULL DEFAULT '{}'
+    custom_fields jsonb       NOT NULL DEFAULT '{}',
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE business_fieldperm ENABLE ROW LEVEL SECURITY;
 ALTER TABLE business_fieldperm FORCE ROW LEVEL SECURITY;

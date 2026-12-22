@@ -88,7 +88,7 @@ func TestEntityService_PG_Update_MultiConnectionPool_RealLifecycleFunction_Initi
 	// real (transaction-scoped) set_tenant_context and a multi-connection
 	// pool, previously returned NotFoundError here for a record that
 	// unquestionably exists and belongs to the caller's own tenant.
-	updated, err := svc.Update(ctx, created.ID, map[string]any{"status": "final"}, actor)
+	updated, err := svc.Update(ctx, created.ID, map[string]any{"status": "final"}, actor, nil)
 	require.NoError(t, err, "Update's initial standalone Get must find the caller's own record")
 	assert.Equal(t, "final", updated.Data["status"])
 }
@@ -104,7 +104,7 @@ func TestEntityService_PG_Delete_MultiConnectionPool_RealLifecycleFunction_Initi
 	created, err := svc.Create(ctx, map[string]any{"status": "draft"}, actor)
 	require.NoError(t, err)
 
-	err = svc.Delete(ctx, created.ID, actor)
+	err = svc.Delete(ctx, created.ID, actor, nil)
 	require.NoError(t, err, "Delete's initial standalone Get must find the caller's own record")
 
 	_, err = svc.Get(ctx, created.ID)
@@ -127,6 +127,6 @@ func TestEntityService_PG_Update_MultiConnectionPool_TenantBCannotUpdateTenantAR
 	ctxB := tenant.WithContext(context.Background(), tenant.TenantContext{TenantID: tenantB})
 	actorB := &def.Actor{UserID: uuid.New(), TenantID: tenantB}
 
-	_, err = svc.Update(ctxB, created.ID, map[string]any{"status": "hijacked"}, actorB)
+	_, err = svc.Update(ctxB, created.ID, map[string]any{"status": "hijacked"}, actorB, nil)
 	assert.True(t, runtime.IsNotFound(err), "tenant B must never be able to update tenant A's record, expected NotFoundError, got: %v", err)
 }

@@ -87,7 +87,8 @@ CREATE TABLE IF NOT EXISTS business_popcheck (
     CONSTRAINT business_popcheck_attached_to_type_check
         CHECK (attached_to_type IN ('iam_user','platform_tenant')),
     CONSTRAINT business_popcheck_attached_to_pair_check
-        CHECK ((attached_to IS NULL) = (attached_to_type IS NULL))
+        CHECK ((attached_to IS NULL) = (attached_to_type IS NULL)),
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE business_popcheck ENABLE ROW LEVEL SECURITY;
 ALTER TABLE business_popcheck FORCE ROW LEVEL SECURITY;
@@ -1171,7 +1172,7 @@ SELECT c.relrowsecurity, c.relforcerowsecurity FROM pg_class c
 
 		// DELETE.
 		err = repo.WithTx(tctxA, func(txCtx context.Context) error {
-			return repo.Delete(txCtx, created.ID)
+			return repo.Delete(txCtx, created.ID, nil)
 		})
 		if err != nil {
 			t.Fatalf("delete after migration: %v", err)
@@ -1393,7 +1394,7 @@ func TestPopulatedMigration_TenantIsolationThroughRepository_PG(t *testing.T) {
 
 	t.Run("tenant A cannot delete tenant B's row", func(t *testing.T) {
 		_ = repo.WithTx(tctxA, func(txCtx context.Context) error {
-			return repo.Delete(txCtx, bRowID)
+			return repo.Delete(txCtx, bRowID, nil)
 		})
 		var stillThere bool
 		if err := f.pool.QueryRow(f.ctx,

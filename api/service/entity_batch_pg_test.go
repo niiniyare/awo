@@ -281,7 +281,8 @@ CREATE TABLE `+entityName+` (
     code          text UNIQUE,
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE `+entityName+` ENABLE ROW LEVEL SECURITY;
 ALTER TABLE `+entityName+` FORCE ROW LEVEL SECURITY;

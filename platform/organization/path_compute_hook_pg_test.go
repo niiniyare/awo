@@ -64,6 +64,8 @@ func setupOrgPGService(t *testing.T) (svc *service.EntityService, pool *pgxpool.
 	migrationSQL, err := os.ReadFile(migrationPath)
 	require.NoError(t, err, "read real platform_organization migration")
 	testdb.ApplySQL(t, pool, string(migrationSQL))
+	// See migration/rowversion: added separately in production.
+	testdb.AddRowVersion(t, pool, "platform_organization")
 	testdb.ApplySQL(t, pool, `
 GRANT SELECT, INSERT, UPDATE, DELETE ON platform_organization TO `+testdb.AppRole+`;
 `)

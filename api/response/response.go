@@ -68,6 +68,11 @@ func ErrorBody(err error) Error {
 		return Error{Code: "forbidden", Message: pe.Error()}
 	}
 
+	var ce *runtime.ConflictError
+	if errors.As(err, &ce) {
+		return Error{Code: "conflict", Message: ce.Error()}
+	}
+
 	return Error{Code: "internal_error", Message: "An unexpected error occurred"}
 }
 

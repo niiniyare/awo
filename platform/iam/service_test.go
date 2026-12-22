@@ -98,7 +98,7 @@ func (r *testRepo) Create(_ context.Context, _ driver.CreateInput) (*def.EntityR
 func (r *testRepo) Update(_ context.Context, _ uuid.UUID, _ driver.UpdateInput) (*def.EntityRecord, error) {
 	return &def.EntityRecord{}, nil
 }
-func (r *testRepo) Delete(_ context.Context, _ uuid.UUID) error { return nil }
+func (r *testRepo) Delete(_ context.Context, _ uuid.UUID, _ *int64) error { return nil }
 func (r *testRepo) BulkCreate(_ context.Context, _ []driver.CreateInput) ([]*def.EntityRecord, error) {
 	return nil, nil
 }

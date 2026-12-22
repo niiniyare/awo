@@ -53,6 +53,13 @@ const (
 	ColCreatedAt = "created_at"
 	ColUpdatedAt = "updated_at"
 
+	// ColRowVersion is the framework-managed optimistic-concurrency token,
+	// present on every entity table. It is deliberately not called "version":
+	// platform_registry already declares a business field by that name, and a
+	// framework column colliding with a declared field would be ambiguous in
+	// both the SELECT list and the writable-field check.
+	ColRowVersion = "row_version"
+
 	// ColCustomFields is the jsonb column carrying tenant-defined custom field
 	// values. Present unless the entity declares NoCustomFields.
 	ColCustomFields = "custom_fields"

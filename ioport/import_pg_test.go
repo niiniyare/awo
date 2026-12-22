@@ -46,7 +46,8 @@ CREATE TABLE ` + ioPGEntityName + ` (
     price         text,
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE ` + ioPGEntityName + ` ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ` + ioPGEntityName + ` FORCE ROW LEVEL SECURITY;

@@ -75,6 +75,31 @@ func (e *NotFoundError) Error() string {
 	return fmt.Sprintf("%s not found", e.EntityName)
 }
 
+// ConflictError signals that a write was refused because the caller's
+// expected row version does not match the row's current one — another
+// transaction changed the record in between.
+//
+// It is distinct from NotFoundError on purpose. Both arrive at the
+// repository as "the UPDATE matched no rows", but they mean different things
+// to a caller: a conflict is retryable after re-reading, a missing record is
+// not. Collapsing them into 404 would tell a user editing a live record that
+// it had been deleted.
+type ConflictError struct {
+	EntityName string
+	ID         string
+	Expected   int64
+	Actual     int64
+}
+
+func (e *ConflictError) Error() string {
+	if e.Actual > 0 {
+		return fmt.Sprintf("%s %s was modified by another request: expected row_version %d, found %d",
+			e.EntityName, e.ID, e.Expected, e.Actual)
+	}
+	return fmt.Sprintf("%s %s was modified by another request: expected row_version %d",
+		e.EntityName, e.ID, e.Expected)
+}
+
 // PermissionError signals that the authenticated actor lacks the required
 // permission. Maps to HTTP 403.
 type PermissionError struct {
@@ -174,6 +199,10 @@ func HTTPStatus(err error) int {
 	var pe *PermissionError
 	if errors.As(err, &pe) {
 		return 403
+	}
+	var ce *ConflictError
+	if errors.As(err, &ce) {
+		return 409
 	}
 	var be *BusinessError
 	if errors.As(err, &be) {

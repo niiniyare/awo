@@ -81,7 +81,7 @@ func (m *mockRepo) Create(_ context.Context, _ driver.CreateInput) (*def.EntityR
 func (m *mockRepo) Update(_ context.Context, _ uuid.UUID, _ driver.UpdateInput) (*def.EntityRecord, error) {
 	return nil, errors.New("not implemented")
 }
-func (m *mockRepo) Delete(_ context.Context, _ uuid.UUID) error { return nil }
+func (m *mockRepo) Delete(_ context.Context, _ uuid.UUID, _ *int64) error { return nil }
 func (m *mockRepo) BulkCreate(_ context.Context, _ []driver.CreateInput) ([]*def.EntityRecord, error) {
 	return nil, errors.New("not implemented")
 }

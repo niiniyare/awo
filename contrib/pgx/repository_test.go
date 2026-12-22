@@ -29,7 +29,8 @@ CREATE TABLE test_entity (
     code          text,
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 
 ALTER TABLE test_entity ENABLE ROW LEVEL SECURITY;
@@ -327,7 +328,7 @@ func TestRepository_Delete_RemovesRecord(t *testing.T) {
 	rec, err := repo.Create(ctx, driver.CreateInput{Data: map[string]any{"name": "ToDelete"}})
 	require.NoError(t, err)
 
-	require.NoError(t, repo.Delete(ctx, rec.ID))
+	require.NoError(t, repo.Delete(ctx, rec.ID, nil))
 
 	_, err = repo.Get(ctx, rec.ID)
 	assert.True(t, runtime.IsNotFound(err), "deleted record must not be found")
@@ -337,7 +338,7 @@ func TestRepository_Delete_NotFound(t *testing.T) {
 	pool, _, ctx := setupRepoTest(t)
 	repo := newRepo(pool)
 
-	err := repo.Delete(ctx, uuid.New())
+	err := repo.Delete(ctx, uuid.New(), nil)
 	require.Error(t, err)
 	assert.True(t, runtime.IsNotFound(err))
 }

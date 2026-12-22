@@ -48,6 +48,9 @@ import (
 	_ "awo.so/awo/platform/registry/migrations"
 	_ "awo.so/awo/platform/settings/migrations"
 	_ "awo.so/awo/platform/tenant/migrations"
+
+	// Cross-cutting: adds row_version to every entity table (priority 51).
+	_ "awo.so/awo/migration/rowversion"
 )
 
 func runMigrate(args []string) error {

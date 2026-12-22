@@ -78,11 +78,19 @@ func (r *entityServiceActionRepo) Create(ctx context.Context, data map[string]an
 }
 
 func (r *entityServiceActionRepo) Update(ctx context.Context, id uuid.UUID, patch map[string]any) (*def.EntityRecord, error) {
-	return r.svc.Update(ctx, id, patch, r.actor)
+	// nil: no expected row version.
+	//
+	// ActionEntityRepo is the in-process port a custom action handler writes
+	// through, not the HTTP surface, and it exposes no way for the handler to
+	// state an expectation — adding one would change def.ActionEntityRepo,
+	// which sits behind the frozen def.ActionRuntime. Action writes therefore
+	// remain last-write-wins in K0; the K1 executor takes ownership of
+	// actions and supplies the version there. Recorded in the K0 report.
+	return r.svc.Update(ctx, id, patch, r.actor, nil)
 }
 
 func (r *entityServiceActionRepo) Delete(ctx context.Context, id uuid.UUID) error {
-	return r.svc.Delete(ctx, id, r.actor)
+	return r.svc.Delete(ctx, id, r.actor, nil) // see Update above
 }
 
 // actionFilterValue extracts the *filter.Filter from an ActionFilter (any),

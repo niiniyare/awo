@@ -78,6 +78,9 @@ func setupExpenseDemo(t *testing.T) *expenseDemo {
 	testdb.ApplySQL(t, pool, realMigration(t, "platform", "iam", "migrations", "001_iam_user.up.sql"))
 	testdb.ApplySQL(t, pool, realMigration(t, "platform", "audit", "migrations", "001_platform_audit_log.up.sql"))
 	testdb.ApplySQL(t, pool, realMigration(t, "examples", "expense", "migrations", "001_create_business_expense.up.sql"))
+	// migration/rowversion adds this in production; it ALTERs every entity
+	// table in the product, so an isolated schema adds it per fixture table.
+	testdb.AddRowVersion(t, pool, "platform_tenant", "iam_user", "business_expense")
 	testdb.ApplySQL(t, pool, `
 GRANT SELECT, INSERT, UPDATE, DELETE ON business_expense TO `+testdb.AppRole+`;
 GRANT SELECT, UPDATE ON iam_user TO `+testdb.AppRole+`;

@@ -28,7 +28,8 @@ CREATE TABLE test_entity_unique (
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
     updated_at    timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT test_entity_unique_code_uniq UNIQUE (code)
+    CONSTRAINT test_entity_unique_code_uniq UNIQUE (code),
+    row_version bigint NOT NULL DEFAULT 1
 );
 
 ALTER TABLE test_entity_unique ENABLE ROW LEVEL SECURITY;

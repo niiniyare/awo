@@ -82,7 +82,8 @@ CREATE TABLE ` + tableName + ` (
     ssn           text,
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE ` + tableName + ` ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ` + tableName + ` FORCE ROW LEVEL SECURITY;
@@ -389,7 +390,7 @@ func TestEntityService_PG_Update_DataAuditFailure_RollsBackMutation(t *testing.T
 	// this test removes.
 	testdb.ActivateTenant(t, h.pool, tenantID)
 
-	_, err = h.svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor)
+	_, err = h.svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor, nil)
 	require.Error(t, err, "a CategoryData audit failure on update must propagate (ADR-027)")
 
 	var status string

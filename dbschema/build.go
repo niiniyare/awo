@@ -143,6 +143,15 @@ func BuildTable(es *compiler.EntitySchema, opts Options) (*Table, error) {
 		NotNull: true,
 		Default: "now()",
 	})
+	// Every entity table carries the optimistic-concurrency token, including
+	// entities with no updated_at: immutability of a column is not the same
+	// claim as "no concurrent writer can race a delete".
+	t.Columns = append(t.Columns, Column{
+		Name:    ColRowVersion,
+		Type:    CanonicalType("bigint"),
+		NotNull: true,
+		Default: "1",
+	})
 	if es.HasUpdatedAt {
 		t.Columns = append(t.Columns, Column{
 			Name:    ColUpdatedAt,

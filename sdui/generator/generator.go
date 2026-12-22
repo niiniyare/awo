@@ -40,6 +40,12 @@ import (
 	"awo.so/awo/sdui/widget"
 )
 
+// rowVersionField is the optimistic-concurrency token's field name. Declared
+// here rather than imported from api/handler or dbschema: sdui must not
+// depend on either (see the package dependency map), and the name is part of
+// the wire contract both ends already agree on.
+const rowVersionField = "row_version"
+
 // FieldDef is the generator's view of a single entity field.
 // It carries the semantic metadata needed to construct a widget.Node.
 // This is a simplified projection of awo/def.FieldDef — the generator does
@@ -652,6 +658,17 @@ func (g *EntityGenerator) buildForm(schema EntitySchema, ctx sduictx.GeneratorCo
 		if schema.DetailURL != "" {
 			ds.ReadURL = schema.DetailURL
 		}
+		// The API refuses a PATCH without the expected row_version, so an
+		// edit form has to carry the value its own read returned. Hidden
+		// rather than absent: it must round-trip from ReadURL into the
+		// submitted body, which a field the form does not know about would
+		// not do. It is not a permission gate, which is the one use
+		// widget.Node.Hidden forbids.
+		formBody = append(formBody, &widget.Node{
+			Kind:   widget.NodeNumber,
+			Name:   rowVersionField,
+			Hidden: true,
+		})
 	}
 
 	form := &widget.Node{

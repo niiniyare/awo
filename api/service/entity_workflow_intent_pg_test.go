@@ -211,7 +211,7 @@ func TestEntityService_PG_Update_WorkflowTriggered_PersistsIntentTransactionally
 		created.ID, string(events.EventWorkflowTriggerFired)).Scan(&createCount))
 	assert.Equal(t, 0, createCount, "an on_update trigger must not fire on Create")
 
-	updated, err := svc.Update(ctx, created.ID, map[string]any{"status": "final"}, actor)
+	updated, err := svc.Update(ctx, created.ID, map[string]any{"status": "final"}, actor, nil)
 	require.NoError(t, err)
 
 	var count int
@@ -233,7 +233,7 @@ func TestEntityService_PG_Delete_WorkflowTriggered_PersistsIntentTransactionally
 	created, err := svc.Create(ctx, map[string]any{"status": "draft"}, actor)
 	require.NoError(t, err)
 
-	require.NoError(t, svc.Delete(ctx, created.ID, actor))
+	require.NoError(t, svc.Delete(ctx, created.ID, actor, nil))
 
 	var count int
 	require.NoError(t, testdb.QueryRowSQL(t, pool,

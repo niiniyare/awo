@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS business_linkscope (
     title         varchar(100) NOT NULL,
     owner         uuid         REFERENCES iam_user(id),
     watchers      uuid[],
-    custom_fields jsonb        NOT NULL DEFAULT '{}'
+    custom_fields jsonb        NOT NULL DEFAULT '{}',
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE business_linkscope ENABLE ROW LEVEL SECURITY;
 ALTER TABLE business_linkscope FORCE ROW LEVEL SECURITY;

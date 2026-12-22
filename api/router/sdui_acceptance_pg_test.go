@@ -121,7 +121,8 @@ CREATE TABLE IF NOT EXISTS business_sduicheck (
     CONSTRAINT business_sduicheck_attached_to_type_check
         CHECK (attached_to_type IN ('iam_user','platform_tenant')),
     CONSTRAINT business_sduicheck_attached_to_pair_check
-        CHECK ((attached_to IS NULL) = (attached_to_type IS NULL))
+        CHECK ((attached_to IS NULL) = (attached_to_type IS NULL)),
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE business_sduicheck ENABLE ROW LEVEL SECURITY;
 ALTER TABLE business_sduicheck FORCE ROW LEVEL SECURITY;
@@ -159,6 +160,7 @@ func setupSDUIAcceptance(t *testing.T) *sduiAcceptance {
 	testdb.InstallTenantLifecycle(t, pool)
 	testdb.ApplySQL(t, pool, realMigration(t, "platform", "iam", "migrations", "001_iam_user.up.sql"))
 	testdb.ApplySQL(t, pool, realMigration(t, "platform", "audit", "migrations", "001_platform_audit_log.up.sql"))
+	testdb.AddRowVersion(t, pool, "platform_tenant", "iam_user")
 	testdb.ApplySQL(t, pool, sduiCheckDDL)
 	testdb.ApplySQL(t, pool, `
 GRANT SELECT, UPDATE ON iam_user TO `+testdb.AppRole+`;

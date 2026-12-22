@@ -122,7 +122,8 @@ CREATE TABLE IF NOT EXISTS business_tenantcheck (
     created_at    timestamptz NOT NULL DEFAULT NOW(),
     updated_at    timestamptz NOT NULL DEFAULT NOW(),
     label         varchar(100) NOT NULL,
-    custom_fields jsonb       NOT NULL DEFAULT '{}'
+    custom_fields jsonb       NOT NULL DEFAULT '{}',
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE business_tenantcheck ENABLE ROW LEVEL SECURITY;
 ALTER TABLE business_tenantcheck FORCE ROW LEVEL SECURITY;
@@ -228,6 +229,10 @@ func setupIdentityHarnessFor(
 	require.NoError(t, err, "read real platform_tenant migration")
 	testdb.ApplySQL(t, pool, string(tenantMigration))
 	testdb.InstallTenantLifecycle(t, pool)
+	// The real migration predates row_version, which migration/rowversion
+	// adds separately in production. Without it the repository's SELECT on
+	// platform_tenant fails and tenant resolution answers "tenant not found".
+	testdb.AddRowVersion(t, pool, "platform_tenant")
 	testdb.ApplySQL(t, pool, entityDDL)
 
 	if cfg.audit {
@@ -341,8 +346,54 @@ func setupIdentityHarnessFor(
 
 // do issues a request through the real Fiber app. tenantHeader == "" omits
 // the header entirely; use headerAbsent for clarity.
+// withCurrentRowVersion models what a real client does before a PATCH: read
+// the record, then send back the row_version the read returned. The API
+// requires the field (K0-5), and these tests are about field permissions,
+// SDUI and tenant isolation — not concurrency — so re-deriving it here keeps
+// them from carrying a hard-coded version that goes stale the moment an
+// earlier subtest updates the same record. The gate itself is covered
+// directly by api/handler's TestTakeExpectedRowVersion_*.
+func (h *identityHarness) withCurrentRowVersion(
+	t *testing.T, path, token, tenantHeader, body string,
+) string {
+	t.Helper()
+	if body != "" && !strings.HasPrefix(strings.TrimSpace(body), "{") {
+		return body
+	}
+	parsed := map[string]any{}
+	if body != "" {
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			return body // a deliberately malformed body: leave it exactly as written
+		}
+	}
+	if _, already := parsed["row_version"]; already {
+		return body
+	}
+	status, read := h.do(t, http.MethodGet, path, token, tenantHeader, "")
+	if status != http.StatusOK {
+		return body // the test expects this request to fail before any write
+	}
+	var envelope struct {
+		Data struct {
+			RowVersion int64 `json:"row_version"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(read), &envelope); err != nil || envelope.Data.RowVersion == 0 {
+		return body
+	}
+	parsed["row_version"] = envelope.Data.RowVersion
+	out, err := json.Marshal(parsed)
+	require.NoError(t, err)
+	return string(out)
+}
+
 func (h *identityHarness) do(t *testing.T, method, path, token, tenantHeader, body string) (int, string) {
 	t.Helper()
+	// DELETE carries the expected row_version too, in a body — see the
+	// handler's own comment for why a body rather than a query parameter.
+	if method == http.MethodPatch || method == http.MethodDelete {
+		body = h.withCurrentRowVersion(t, path, token, tenantHeader, body)
+	}
 	var rdr io.Reader
 	if body != "" {
 		rdr = strings.NewReader(body)

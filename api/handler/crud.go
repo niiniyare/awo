@@ -139,6 +139,51 @@ func (h *EntityHandler) Create(c *fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: h.recordToResponse(created)})
 }
 
+// rowVersionField is the body field carrying the caller's expected
+// row_version on a write. It is required on every API update and delete:
+// defaulting a missing value to "no check" would make a forgotten field
+// silently restore last-write-wins, which is the behaviour row_version
+// exists to remove. Absent or malformed is a 422 naming the field.
+const rowVersionField = "row_version"
+
+// takeExpectedRowVersion removes rowVersionField from body and returns it.
+// Removing matters: row_version is framework-managed, so leaving it in the
+// patch would reach the repository's writable-field check and be refused as
+// an unknown field — the caller would be punished for sending exactly what
+// this handler asked for.
+func takeExpectedRowVersion(body map[string]any) (*int64, error) {
+	raw, ok := body[rowVersionField]
+	if !ok {
+		return nil, &runtime.ValidationError{Fields: map[string]string{
+			rowVersionField: "required: send the row_version you read, so a concurrent change is detected",
+		}}
+	}
+	delete(body, rowVersionField)
+
+	var v int64
+	switch n := raw.(type) {
+	case float64: // encoding/json decodes every number into float64
+		v = int64(n)
+		if float64(v) != n {
+			return nil, &runtime.ValidationError{Fields: map[string]string{
+				rowVersionField: "must be a whole number",
+			}}
+		}
+	case int64:
+		v = n
+	default:
+		return nil, &runtime.ValidationError{Fields: map[string]string{
+			rowVersionField: "must be a number",
+		}}
+	}
+	if v < 1 {
+		return nil, &runtime.ValidationError{Fields: map[string]string{
+			rowVersionField: "must be 1 or greater",
+		}}
+	}
+	return &v, nil
+}
+
 // Update handles PATCH /api/v1/entities/:entity/:id
 func (h *EntityHandler) Update(c *fiber.Ctx) error {
 	id, err := parseUUID(c, "id")
@@ -153,7 +198,11 @@ func (h *EntityHandler) Update(c *fiber.Ctx) error {
 			Fields: map[string]string{"_body": "invalid JSON"},
 		}))
 	}
-	updated, err := h.svc.Update(c.UserContext(), id, body, actorFromContext(c))
+	expected, err := takeExpectedRowVersion(body)
+	if err != nil {
+		return h.handleError(c, err)
+	}
+	updated, err := h.svc.Update(c.UserContext(), id, body, actorFromContext(c), expected)
 	if err != nil {
 		return h.handleError(c, err)
 	}
@@ -168,7 +217,24 @@ func (h *EntityHandler) Delete(c *fiber.Ctx) error {
 			Fields: map[string]string{"id": "must be a valid UUID"},
 		}))
 	}
-	if err := h.svc.Delete(c.UserContext(), id, actorFromContext(c)); err != nil {
+	// DELETE carries a body here. It is unusual but not disallowed, and the
+	// alternative — a query parameter — would put a concurrency token in
+	// access logs and browser history.
+	var body map[string]any
+	if len(c.Body()) > 0 {
+		if err := json.Unmarshal(c.Body(), &body); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
+				Fields: map[string]string{"_body": "invalid JSON"},
+			}))
+		}
+	} else {
+		body = map[string]any{}
+	}
+	expected, err := takeExpectedRowVersion(body)
+	if err != nil {
+		return h.handleError(c, err)
+	}
+	if err := h.svc.Delete(c.UserContext(), id, actorFromContext(c), expected); err != nil {
 		return h.handleError(c, err)
 	}
 	return c.SendStatus(fiber.StatusNoContent)
@@ -259,7 +325,9 @@ func (h *EntityHandler) DeleteBatch(c *fiber.Ctx) error {
 	deleted := 0
 	err := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
 		for _, id := range ids {
-			if err := h.svc.Delete(txCtx, id, actor); err != nil {
+			// Batch delete is a filter-style sweep over explicit IDs with no
+			// per-row expectation, matching BulkUpdate: nil skips the check.
+			if err := h.svc.Delete(txCtx, id, actor, nil); err != nil {
 				return &batchDeleteError{id: id, err: err}
 			}
 			deleted++
@@ -420,6 +488,10 @@ func recordToMap(rec *def.EntityRecord) map[string]any {
 		"tenant_id":  rec.TenantID,
 		"created_at": rec.CreatedAt,
 		"updated_at": rec.UpdatedAt,
+		// The client cannot send an expected row_version on its next write
+		// unless a read gave it one, so every response that carries a record
+		// carries its token.
+		rowVersionField: rec.RowVersion,
 	}
 	for k, v := range rec.Data {
 		m[k] = v

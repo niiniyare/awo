@@ -538,6 +538,12 @@ func bootstrapAndTenantSQL(t *testing.T) []string {
 		out = append(out, readModuleMigration(t, step.module, step.file))
 	}
 	out = append(out, readRepoFile(t, "platform/tenant/migrations/001_platform_tenant.up.sql"))
+	// platform_tenant predates row_version, which migration/rowversion adds
+	// across every entity table. Without it the hand-maintained prerequisite
+	// and the generated metadata disagree on one column — a real difference,
+	// but one production closes with that migration rather than by editing
+	// the applied tenant migration.
+	out = append(out, `ALTER TABLE platform_tenant ADD COLUMN IF NOT EXISTS row_version BIGINT NOT NULL DEFAULT 1;`)
 	return out
 }
 

@@ -401,7 +401,8 @@ CREATE TABLE IF NOT EXISTS business_linkcheck (
     updated_at    timestamptz NOT NULL DEFAULT NOW(),
     label         varchar(100) NOT NULL,
     owner         uuid        REFERENCES platform_tenant(id),
-    custom_fields jsonb       NOT NULL DEFAULT '{}'
+    custom_fields jsonb       NOT NULL DEFAULT '{}',
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE business_linkcheck ENABLE ROW LEVEL SECURITY;
 ALTER TABLE business_linkcheck FORCE ROW LEVEL SECURITY;

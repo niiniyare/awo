@@ -97,7 +97,7 @@ func TestFakeStoreCRUD(t *testing.T) {
 	_ = pageInfo
 
 	// --- Delete ---
-	if err := store.Delete(ctx, created.ID); err != nil {
+	if err := store.Delete(ctx, created.ID, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 

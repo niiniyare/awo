@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS test_link_probe (
     id         uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id  uuid        NOT NULL REFERENCES platform_tenant(id),
     created_at timestamptz NOT NULL DEFAULT NOW(),
-    owner      uuid        NOT NULL REFERENCES iam_user(id)
+    owner      uuid        NOT NULL REFERENCES iam_user(id),
+    row_version bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE test_link_probe ENABLE ROW LEVEL SECURITY;
 ALTER TABLE test_link_probe FORCE ROW LEVEL SECURITY;

@@ -26,6 +26,11 @@ var phase0RegisteredModules = map[string]bool{
 	"registry":     true,
 	"organization": true,
 	"backfill":     true,
+	// rowversion is later still than Phase 0, and depends on every module
+	// above. A genuine pre-Phase-0 database did not have it either, and
+	// leaving it in the subset would make topoSort refuse a dependency set
+	// the subset deliberately omits.
+	"rowversion": true,
 }
 
 // TestUpgradePath_ExistingDatabaseConvergesWithFreshInstall is the regression

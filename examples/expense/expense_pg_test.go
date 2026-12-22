@@ -60,7 +60,8 @@ $$;
 const iamUserStubDDL = `
 CREATE TABLE IF NOT EXISTS iam_user (
     id        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id uuid NOT NULL
+    tenant_id uuid NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1
 );
 `
 
@@ -83,6 +84,9 @@ func setupExpenseService(t *testing.T) (svc *service.EntityService, pool *pgxpoo
 	migrationSQL, err := os.ReadFile(filepath.Join("migrations", "001_create_business_expense.up.sql"))
 	require.NoError(t, err, "read real business_expense migration")
 	testdb.ApplySQL(t, p, string(migrationSQL))
+	// migration/rowversion adds this column in production; it ALTERs every
+	// entity table, so an isolated schema adds it per fixture table.
+	testdb.AddRowVersion(t, p, "business_expense")
 	testdb.ApplySQL(t, p, `GRANT SELECT, INSERT, UPDATE, DELETE ON business_expense TO `+testdb.AppRole+`;`)
 	// The serving role must be able to READ a Link field's target table: a
 	// write naming submitted_by is now validated against iam_user under the
@@ -174,11 +178,11 @@ func TestExpense_StatusTransitionGuard_ValidTransition_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "draft", created.Data["status"])
 
-	submitted, err := svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor)
+	submitted, err := svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor, nil)
 	require.NoError(t, err, "draft -> submitted must be allowed")
 	assert.Equal(t, "submitted", submitted.Data["status"])
 
-	approved, err := svc.Update(ctx, created.ID, map[string]any{"status": "approved"}, actor)
+	approved, err := svc.Update(ctx, created.ID, map[string]any{"status": "approved"}, actor, nil)
 	require.NoError(t, err, "submitted -> approved must be allowed")
 	assert.Equal(t, "approved", approved.Data["status"])
 }
@@ -199,7 +203,7 @@ func TestExpense_StatusTransitionGuard_InvalidTransition_Rejected(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, "draft", created.Data["status"])
 
-	_, err = svc.Update(ctx, created.ID, map[string]any{"status": "approved"}, actor)
+	_, err = svc.Update(ctx, created.ID, map[string]any{"status": "approved"}, actor, nil)
 	assert.Error(t, err, "draft -> approved must be rejected (must go through submitted)")
 
 	var be *runtime.BusinessError
@@ -235,7 +239,7 @@ func TestExpense_StatusTransitionGuard_UnrelatedFieldUpdate_Unaffected(t *testin
 	// just "update exists" (the exact failure mode this test would catch if
 	// StatusTransitionGuard repeated platform/organization.MoveGuard's
 	// parameter-order bug — see the technical findings register).
-	updated, err := svc.Update(ctx, created.ID, map[string]any{"notes": "receipt attached"}, actor)
+	updated, err := svc.Update(ctx, created.ID, map[string]any{"notes": "receipt attached"}, actor, nil)
 	require.NoError(t, err, "updating an unrelated field must not be blocked by the status guard")
 	assert.Equal(t, "receipt attached", updated.Data["notes"])
 	assert.Equal(t, "draft", updated.Data["status"])

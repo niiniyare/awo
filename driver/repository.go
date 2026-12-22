@@ -56,7 +56,10 @@ type EntityRepository[T any] interface {
 
 	// Delete removes a record. The framework hook pipeline (before_delete,
 	// after_delete) runs inside this call.
-	Delete(ctx context.Context, id uuid.UUID) error
+	// Delete removes the record. expectedRowVersion follows the same rule as
+	// UpdateInput.ExpectedRowVersion: non-nil enforces optimistic
+	// concurrency, nil skips the check.
+	Delete(ctx context.Context, id uuid.UUID, expectedRowVersion *int64) error
 
 	// --- Bulk operations ---
 
@@ -101,6 +104,18 @@ type UpdateInput struct {
 
 	// Actor is the principal performing the update.
 	Actor *def.Actor
+
+	// ExpectedRowVersion is the row_version the caller believes the record
+	// currently holds. When set, the UPDATE matches only a row still at that
+	// version and a mismatch is reported as *runtime.ConflictError; the
+	// caller re-reads and decides what to do.
+	//
+	// Nil means no check, which is correct only for a caller that cannot
+	// have raced anyone — a framework-internal write with no user-visible
+	// prior read. Every write originating from the API carries a value: the
+	// HTTP layer requires it rather than defaulting it, so a forgotten field
+	// is a 400 rather than a silent last-write-wins.
+	ExpectedRowVersion *int64
 }
 
 // Patch carries field values for a BulkUpdate operation.

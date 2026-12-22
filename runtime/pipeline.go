@@ -685,14 +685,28 @@ func mergeMaps(base, patch map[string]any) map[string]any {
 // Framework-managed writes to these fields are unaffected: defaults, naming
 // series, hooks and action handlers operate on the record after this point,
 // not on the caller's input.
+// frameworkRowVersionField is the optimistic-concurrency column's name,
+// duplicated here rather than imported from dbschema: runtime must not
+// depend on the schema-generation package (see the package dependency map).
+const frameworkRowVersionField = "row_version"
+
 func rejectReadOnlyWrites(es *compiler.EntitySchema, data map[string]any) error {
-	if len(es.ReadOnlyFields) == 0 || len(data) == 0 {
+	if len(data) == 0 {
 		return nil
 	}
 	ve := &ValidationError{}
 	for field := range data {
 		if es.ReadOnlyFields[field] {
 			ve.AddField(field, fmt.Sprintf("%s is read-only and cannot be set through the API", field))
+		}
+		// row_version is framework-managed: the database defaults it and
+		// every successful write increments it. Refuse it on the way in, on
+		// create as well as update — a caller able to choose the value could
+		// forge the expectation it is checked against, which would defeat
+		// optimistic concurrency entirely rather than merely corrupt a row.
+		if field == frameworkRowVersionField {
+			ve.AddField(field, "row_version is managed by the framework and cannot be set; "+
+				"send it as the expected value on an update instead")
 		}
 	}
 	if ve.IsEmpty() {

@@ -74,7 +74,7 @@ func TestEntityService_PG_Update_AuditRow_ActorAttributionCorrect(t *testing.T) 
 	created, err := h.svc.Create(ctx, map[string]any{"status": "draft"}, creator)
 	require.NoError(t, err)
 
-	updated, err := h.svc.Update(ctx, created.ID, map[string]any{"status": "final"}, updater)
+	updated, err := h.svc.Update(ctx, created.ID, map[string]any{"status": "final"}, updater, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "final", updated.Data["status"])
 
@@ -108,7 +108,7 @@ func TestEntityService_PG_Delete_AuditRow_ActorAttributionCorrect(t *testing.T) 
 	created, err := h.svc.Create(ctx, map[string]any{"status": "draft"}, creator)
 	require.NoError(t, err)
 
-	require.NoError(t, h.svc.Delete(ctx, created.ID, deleter))
+	require.NoError(t, h.svc.Delete(ctx, created.ID, deleter, nil))
 
 	var gotTenant, gotRecord uuid.UUID
 	var gotEntity, gotOperation string

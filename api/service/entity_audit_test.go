@@ -85,7 +85,7 @@ func (r *stubRepo) Update(_ context.Context, id uuid.UUID, input driver.UpdateIn
 	return rec, nil
 }
 
-func (r *stubRepo) Delete(_ context.Context, _ uuid.UUID) error { return nil }
+func (r *stubRepo) Delete(_ context.Context, _ uuid.UUID, _ *int64) error { return nil }
 
 func (r *stubRepo) Query(_ context.Context, _ *filter.Filter, _ ...driver.QueryOption) ([]*def.EntityRecord, driver.PageInfo, error) {
 	return nil, driver.PageInfo{}, nil
@@ -194,7 +194,7 @@ func TestEntityService_Update_WritesAuditRecord(t *testing.T) {
 	}
 
 	actor := &def.Actor{UserID: uuid.New(), TenantID: uuid.New()}
-	_, err := svc.Update(context.Background(), repo.current.ID, map[string]any{"status": "active"}, actor)
+	_, err := svc.Update(context.Background(), repo.current.ID, map[string]any{"status": "active"}, actor, nil)
 	if err != nil {
 		t.Fatalf("Update: unexpected error %v", err)
 	}
@@ -228,7 +228,7 @@ func TestEntityService_Delete_WritesAuditRecord(t *testing.T) {
 	}
 
 	actor := &def.Actor{UserID: uuid.New(), TenantID: uuid.New()}
-	err := svc.Delete(context.Background(), repo.current.ID, actor)
+	err := svc.Delete(context.Background(), repo.current.ID, actor, nil)
 	if err != nil {
 		t.Fatalf("Delete: unexpected error %v", err)
 	}

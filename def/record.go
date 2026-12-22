@@ -27,6 +27,18 @@ type EntityRecord struct {
 	// EntityName is the stable name declared on the EntityDefinition.
 	EntityName string
 
+	// RowVersion is the optimistic-concurrency token for this record. It is
+	// framework-managed: the database defaults it to 1 on insert and every
+	// successful update increments it. A client may read it and echo it back
+	// as the expected value on a subsequent write, but may never set it —
+	// being able to choose it would mean being able to forge the expectation
+	// it is checked against.
+	//
+	// Zero means "not loaded" (a record built in memory rather than read
+	// back from a row), never "version zero": no persisted row ever carries
+	// a row_version below 1.
+	RowVersion int64
+
 	// Data holds all field values keyed by field name. Types match the
 	// FieldType semantics:
 	//   FieldTypeData        → string

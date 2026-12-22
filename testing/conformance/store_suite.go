@@ -111,7 +111,7 @@ func (s *StoreSuite) testDelete(t *testing.T) {
 
 	created, _ := store.Create(ctx, makeRecord("test_item", map[string]any{"x": "1"}))
 
-	if err := store.Delete(ctx, created.ID); err != nil {
+	if err := store.Delete(ctx, created.ID, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 

@@ -358,8 +358,13 @@ func InstallTenantLifecycle(t *testing.T, pool *pgxpool.Pool) {
 
 	ddl := `
 CREATE TABLE IF NOT EXISTS platform_tenant (
-    id     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    status text NOT NULL DEFAULT 'ACTIVE'
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    status      text NOT NULL DEFAULT 'ACTIVE',
+    -- The repository SELECTs row_version on every entity table, platform_tenant
+    -- included, so a fixture without it makes tenant resolution fail with
+    -- "tenant not found" rather than a column error — which reads as a
+    -- fixture bug in whichever test happens to notice.
+    row_version bigint NOT NULL DEFAULT 1
 );
 GRANT SELECT, UPDATE ON platform_tenant TO ` + AppRole + `;
 `
@@ -414,6 +419,22 @@ func ApplySQL(t *testing.T, pool *pgxpool.Pool, sql string) {
 	q := contribpgx.NewPoolQuerier(pool)
 	if _, err := q.ExecSQL(context.Background(), sql); err != nil {
 		t.Fatalf("db.ApplySQL:\n%v\nSQL:\n%s", err, sql)
+	}
+}
+
+// AddRowVersion adds the framework-managed row_version column to tables a
+// test created from a module's own migration file.
+//
+// It stands in for migration/rowversion, which cannot be applied here: that
+// migration ALTERs every entity table in the product, and an isolated test
+// schema holds only the one or two a fixture created. The column definition
+// is kept identical to the migration's, so a test still exercises the real
+// shape of the table rather than a weaker one.
+func AddRowVersion(t *testing.T, pool *pgxpool.Pool, tables ...string) {
+	t.Helper()
+	for _, table := range tables {
+		ApplySQL(t, pool, fmt.Sprintf(
+			`ALTER TABLE %q ADD COLUMN IF NOT EXISTS row_version BIGINT NOT NULL DEFAULT 1`, table))
 	}
 }
 

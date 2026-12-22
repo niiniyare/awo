@@ -53,6 +53,7 @@ func TestSystemColumnContract_PlatformTenant_GetWorks_NoTenantIDColumn(t *testin
 	migrationSQL, err := os.ReadFile(filepath.Join("..", "..", "platform", "tenant", "migrations", "001_platform_tenant.up.sql"))
 	require.NoError(t, err, "read real platform_tenant migration")
 	testdb.ApplySQL(t, pool, string(migrationSQL))
+	testdb.AddRowVersion(t, pool, "platform_tenant")
 	testdb.ApplySQL(t, pool, `GRANT SELECT, INSERT, UPDATE ON platform_tenant TO `+testdb.AppRole+`;`)
 
 	repo := contribpgx.NewRepository(pool, es)
@@ -95,11 +96,13 @@ func TestSystemColumnContract_IAMUserRole_CreateAndGetWork_NoUpdatedAtOrCustomFi
 	userMigration, err := os.ReadFile(filepath.Join("..", "..", "platform", "iam", "migrations", "001_iam_user.up.sql"))
 	require.NoError(t, err)
 	testdb.ApplySQL(t, pool, string(userMigration))
+	testdb.AddRowVersion(t, pool, "iam_user")
 	testdb.ApplySQL(t, pool, `GRANT SELECT, INSERT, UPDATE ON iam_user TO `+testdb.AppRole+`;`)
 
 	roleMigration, err := os.ReadFile(filepath.Join("..", "..", "platform", "iam", "migrations", "002_iam_user_role.up.sql"))
 	require.NoError(t, err)
 	testdb.ApplySQL(t, pool, string(roleMigration))
+	testdb.AddRowVersion(t, pool, "iam_user_role")
 	testdb.ApplySQL(t, pool, `GRANT SELECT, INSERT, DELETE ON iam_user_role TO `+testdb.AppRole+`;`)
 
 	userRepo := contribpgx.NewRepository(pool, userSchema)
@@ -159,6 +162,7 @@ func TestSystemColumnContract_CreateWithCustomFields_RejectedExplicitly_NotSilen
 	roleMigration, err := os.ReadFile(filepath.Join("..", "..", "platform", "iam", "migrations", "002_iam_user_role.up.sql"))
 	require.NoError(t, err)
 	testdb.ApplySQL(t, pool, string(roleMigration))
+	testdb.AddRowVersion(t, pool, "iam_user", "iam_user_role")
 	testdb.ApplySQL(t, pool, `GRANT SELECT, INSERT ON iam_user, iam_user_role TO `+testdb.AppRole+`;`)
 
 	roleRepo := contribpgx.NewRepository(pool, roleSchema)

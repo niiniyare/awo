@@ -179,30 +179,44 @@ func (s *EntityService) Create(ctx context.Context, data map[string]any, actor *
 //  3. repo.WithTx: UPDATE + RunAuditRecord + RunAfterUpdate + durable outbox
 //     lifecycle event + durable workflow intent(s) for any matching
 //     WorkflowTrigger, all inside the same transaction (ADR-025 §5, §10, §14)
-func (s *EntityService) Update(ctx context.Context, id uuid.UUID, data map[string]any, actor *def.Actor) (*def.EntityRecord, error) {
-	current, err := s.repo.Get(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-
-	pctx := &runtime.UpdateContext{
-		Ctx:        ctx,
-		EntityName: s.schema.QualifiedName,
-		Data:       data,
-		Actor:      actor,
-	}
-
-	patched, err := s.pipeline.RunBeforeUpdate(pctx, current)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *EntityService) Update(
+	ctx context.Context, id uuid.UUID, data map[string]any, actor *def.Actor, expectedRowVersion *int64,
+) (*def.EntityRecord, error) {
 	var updated *def.EntityRecord
 	if err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
-		var txErr error
+		// Read the current row inside the transaction, holding a row lock.
+		//
+		// This used to run before WithTx, on the bare pool, which meant the
+		// snapshot the Before hooks validated against and the row the UPDATE
+		// then wrote were read in two different transactions — a window in
+		// which another writer could change the record between the two. The
+		// lock closes the window for writers taking the same path, and
+		// ExpectedRowVersion below closes it for everything else.
+		current, txErr := s.repo.Get(txCtx, id, driver.WithForUpdate())
+		if txErr != nil {
+			return txErr
+		}
+
+		pctx := &runtime.UpdateContext{
+			Ctx:        txCtx,
+			EntityName: s.schema.QualifiedName,
+			Data:       data,
+			Actor:      actor,
+		}
+
+		// Before* hooks remain the legacy path in K0 and still run outside
+		// any transaction of their own, but they now run inside this one
+		// because the surrounding read had to move in. That is strictly
+		// safer than before and changes no hook's contract.
+		patched, txErr := s.pipeline.RunBeforeUpdate(pctx, current)
+		if txErr != nil {
+			return txErr
+		}
+
 		updated, txErr = s.repo.Update(txCtx, id, driver.UpdateInput{
-			Data:  patched.Data,
-			Actor: actor,
+			Data:               patched.Data,
+			Actor:              actor,
+			ExpectedRowVersion: expectedRowVersion,
 		})
 		if txErr != nil {
 			return txErr
@@ -232,23 +246,25 @@ func (s *EntityService) Update(ctx context.Context, id uuid.UUID, data map[strin
 //  3. repo.WithTx: DELETE + RunAuditRecord + RunAfterDelete + durable outbox
 //     lifecycle event + durable workflow intent(s) for any matching
 //     WorkflowTrigger, all inside the same transaction (ADR-025 §5, §10, §14)
-func (s *EntityService) Delete(ctx context.Context, id uuid.UUID, actor *def.Actor) error {
-	current, err := s.repo.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	// contrib/pgx.Repository.Get never populates Meta at all — Delete has no
-	// repository-returned post-mutation record to attach the actor to
-	// (Delete itself returns nothing), so it must be set on the pre-deletion
-	// snapshot here, the same one RunAuditRecord below will consume.
-	current.Meta.Actor = actor
-
-	if err := s.pipeline.RunBeforeDelete(ctx, current); err != nil {
-		return err
-	}
-
+func (s *EntityService) Delete(
+	ctx context.Context, id uuid.UUID, actor *def.Actor, expectedRowVersion *int64,
+) error {
 	return s.repo.WithTx(ctx, func(txCtx context.Context) error {
-		if err := s.repo.Delete(txCtx, id); err != nil {
+		// Read and lock inside the transaction, as Update does.
+		current, err := s.repo.Get(txCtx, id, driver.WithForUpdate())
+		if err != nil {
+			return err
+		}
+		// contrib/pgx.Repository.Get never populates Meta at all — Delete has
+		// no repository-returned post-mutation record to attach the actor to
+		// (Delete itself returns nothing), so it must be set on the
+		// pre-deletion snapshot here, the same one RunAuditRecord consumes.
+		current.Meta.Actor = actor
+
+		if err := s.pipeline.RunBeforeDelete(txCtx, current); err != nil {
+			return err
+		}
+		if err := s.repo.Delete(txCtx, id, expectedRowVersion); err != nil {
 			return err
 		}
 		if err := s.pipeline.RunAuditRecord(txCtx, current, current.Data, nil); err != nil {

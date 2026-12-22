@@ -40,7 +40,7 @@ import (
 func deleteBatch(ctx context.Context, svc *service.EntityService, ids []uuid.UUID, actor *def.Actor) error {
 	return svc.WithTx(ctx, func(txCtx context.Context) error {
 		for _, id := range ids {
-			if err := svc.Delete(txCtx, id, actor); err != nil {
+			if err := svc.Delete(txCtx, id, actor, nil); err != nil {
 				return err
 			}
 		}

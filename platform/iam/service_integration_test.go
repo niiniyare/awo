@@ -37,7 +37,8 @@ CREATE TABLE iam_user (
     last_login_at timestamptz,
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE iam_user ENABLE ROW LEVEL SECURITY;
 ALTER TABLE iam_user FORCE ROW LEVEL SECURITY;
@@ -54,7 +55,8 @@ CREATE TABLE iam_user_roles (
     role_name     text NOT NULL,
     custom_fields jsonb,
     created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE iam_user_roles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE iam_user_roles FORCE ROW LEVEL SECURITY;
@@ -77,7 +79,8 @@ CREATE TABLE iam_session (
     revoked_at         timestamptz,
     custom_fields      jsonb,
     created_at         timestamptz NOT NULL DEFAULT now(),
-    updated_at         timestamptz NOT NULL DEFAULT now()
+    updated_at         timestamptz NOT NULL DEFAULT now(),
+    row_version   bigint NOT NULL DEFAULT 1
 );
 ALTER TABLE iam_session ENABLE ROW LEVEL SECURITY;
 ALTER TABLE iam_session FORCE ROW LEVEL SECURITY;
