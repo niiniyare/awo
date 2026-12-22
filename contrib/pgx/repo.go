@@ -890,12 +890,23 @@ func (r *Repository) requireTx(ctx context.Context, op string) error {
 
 // WithTx executes fn inside a database transaction.
 func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	existing := connFromContext(ctx, r.pool)
+	return withTenantWriteTx(ctx, r.pool, fn)
+}
+
+// withTenantWriteTx is WithTx's actual implementation, extracted as a
+// package-level function for the same reason withTenantReadTx was (see its
+// comment): it never touches a Repository's schema, only its pool. Transactor
+// — the write boundary a platform service that owns its own tables needs,
+// having no EntitySchema and no *Repository to call WithTx through — shares
+// this exact path rather than reimplementing transaction lifecycle, panic
+// safety and tenant-context establishment a second time.
+func withTenantWriteTx(ctx context.Context, pool *pgxpool.Pool, fn func(ctx context.Context) error) error {
+	existing := connFromContext(ctx, pool)
 	if existing.InTx() {
 		return fn(ctx)
 	}
 
-	pgxTx, err := r.pool.BeginTx(ctx, pgxlib.TxOptions{})
+	pgxTx, err := pool.BeginTx(ctx, pgxlib.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
@@ -920,7 +931,7 @@ func (r *Repository) WithTx(ctx context.Context, fn func(ctx context.Context) er
 		}
 	}()
 
-	conn := &pgConn{pool: r.pool, txn: pgxTx}
+	conn := &pgConn{pool: pool, txn: pgxTx}
 	txCtx := tx.WithConn(ctx, conn)
 
 	if tc, ok := tenant.TryFromContext(ctx); ok {
