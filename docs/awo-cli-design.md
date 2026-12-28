@@ -1,7 +1,5 @@
 # Awo Framework CLI: design
 
-**Status:** proposed, not implemented · **Date:** 2026-12-22 · **Code read:** `niiniyare/awo` at `002a149`
-
 ## Contents
 
 1. [Summary](#1-summary)
