@@ -6,6 +6,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -352,89 +353,109 @@ const maxBatchDeleteIDs = 200
 // in the loop. No partial deletion is possible.
 func (h *EntityHandler) DeleteBatch(c *fiber.Ctx) error {
 	var body struct {
+		// Records is the version-aware form: every entry names the record
+		// and the version the caller believes it holds.
+		Records []batchDeleteRecord `json:"records"`
+		// IDs is the former, unversioned form. Still parsed so that a caller
+		// sending it gets a message naming the shape to use, rather than
+		// "records is required" against a body that plainly has ids in it.
 		IDs batchIDs `json:"ids"`
 	}
 	if err := c.BodyParser(&body); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
-			Fields: map[string]string{"ids": "request body must be {\"ids\": [\"<uuid>\", ...]} or {\"ids\": \"<uuid>,<uuid>\"}"},
+			Fields: map[string]string{
+				"records": `request body must be {"records": [{"id": "<uuid>", "row_version": <n>}, ...]}`,
+			},
 		}))
 	}
-	if len(body.IDs) == 0 {
+
+	// An unversioned batch is refused rather than served.
+	//
+	// It used to delete without any expectation, which made it the one
+	// mutation path that could lose a concurrent update — and the executor
+	// refuses a delete with no expectation by design, so serving this shape
+	// would mean either bypassing the executor or weakening it for every
+	// caller. Refusing is the only option that keeps both invariants, and it
+	// is a visible break rather than a silent one.
+	if len(body.Records) == 0 && len(body.IDs) > 0 {
+		return c.Status(fiber.StatusUnprocessableEntity).JSON(response.Wrap(&runtime.ValidationError{
+			Fields: map[string]string{
+				"ids": `unversioned batch delete is no longer accepted: send ` +
+					`{"records": [{"id": "<uuid>", "row_version": <n>}, ...]} so each delete ` +
+					`can be checked against the version you read`,
+			},
+		}))
+	}
+	if len(body.Records) == 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
-			Fields: map[string]string{"ids": "at least one id is required"},
+			Fields: map[string]string{"records": "at least one record is required"},
 		}))
 	}
-	if len(body.IDs) > maxBatchDeleteIDs {
+	if len(body.Records) > maxBatchDeleteIDs {
 		return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
-			Fields: map[string]string{"ids": "too many ids in one request (max " + strconv.Itoa(maxBatchDeleteIDs) + ")"},
+			Fields: map[string]string{
+				"records": "too many records in one request (max " + strconv.Itoa(maxBatchDeleteIDs) + ")",
+			},
 		}))
 	}
-	seen := make(map[uuid.UUID]bool, len(body.IDs))
-	ids := make([]uuid.UUID, 0, len(body.IDs))
-	for _, s := range body.IDs {
-		id, err := uuid.Parse(s)
+
+	type target struct {
+		id      uuid.UUID
+		version int64
+	}
+	seen := make(map[uuid.UUID]bool, len(body.Records))
+	targets := make([]target, 0, len(body.Records))
+	for i, rec := range body.Records {
+		field := fmt.Sprintf("records[%d]", i)
+		id, err := uuid.Parse(strings.TrimSpace(rec.ID))
 		if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
-				Fields: map[string]string{"ids": "not a valid UUID: " + s},
+				Fields: map[string]string{field + ".id": "not a valid UUID: " + rec.ID},
 			}))
 		}
-		// Dedupe: a repeated id (e.g. a stale duplicated frontend selection)
-		// would otherwise delete the row once and then fail on its second
-		// occurrence with NotFound inside the same transaction — rolling
-		// back every row in the batch, including the one that legitimately
-		// succeeded first. See this function's own doc comment on the
-		// all-or-nothing transaction.
+		// Every record must carry an expectation. A batch where one entry
+		// omits it would be a batch with one unprotected delete in it, which
+		// is the whole defect in miniature.
+		if rec.RowVersion == nil {
+			return c.Status(fiber.StatusUnprocessableEntity).JSON(response.Wrap(&runtime.ValidationError{
+				Fields: map[string]string{
+					field + ".row_version": "required: send the row_version you read for this record",
+				},
+			}))
+		}
+		if *rec.RowVersion < 1 {
+			return c.Status(fiber.StatusUnprocessableEntity).JSON(response.Wrap(&runtime.ValidationError{
+				Fields: map[string]string{field + ".row_version": "must be 1 or greater"},
+			}))
+		}
+		// Dedupe: a repeated id (a stale duplicated frontend selection)
+		// would delete the row once and then fail on its second occurrence
+		// with NotFound inside the same transaction, rolling back every row
+		// in the batch including the one that legitimately succeeded.
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		ids = append(ids, id)
+		targets = append(targets, target{id: id, version: *rec.RowVersion})
 	}
 
-	// Batch delete does NOT go through the executor, and cannot as the
-	// contract stands. Stated here rather than left implicit, because "every
-	// mutation path uses the executor" would otherwise be a claim this route
-	// quietly falsifies.
-	//
-	// What this route does enforce: authorization (the route is mounted
-	// behind RequirePermission(..., "delete") — see api/router), tenant
-	// isolation (RLS on every statement, as the non-superuser app role), and
-	// all-or-nothing atomicity (one transaction for the whole batch,
-	// including every audit record and outbox event).
-	//
-	// What it cannot enforce: optimistic concurrency. The executor requires
-	// an expected row_version for a delete and refuses a missing one rather
-	// than defaulting it — fail-closed, deliberately. A batch request
-	// carries a list of bare ids and no versions, so routing it through
-	// OpDelete would mean either weakening that invariant for every caller
-	// or changing this endpoint's request shape. Neither belongs in a
-	// correction task.
-	//
-	// What it must therefore refuse: an entity whose profile gives it a
-	// lifecycle. Deleting a submitted document by id, with no version and no
-	// state check, is exactly the hole the executor exists to close, and no
-	// amount of per-row care in this loop closes it. A profiled entity is
-	// refused outright; everything else keeps the behaviour it has today,
-	// where the executor would add nothing this route does not already do.
-	if len(def.RequiredRoles(h.schema.Profile)) > 0 {
-		return h.handleError(c, &runtime.InvalidOperationError{
-			EntityName: h.schema.QualifiedName,
-			Operation:  "delete_batch",
-			Reason: "this entity has a lifecycle (profile " + h.schema.Profile.String() +
-				"), and batch delete cannot check state or row_version; delete each record " +
-				"individually, which goes through the executor",
-		})
-	}
-
-	actor := actorFromContext(c)
+	// One transaction for the whole batch, each delete going through the
+	// executor so authorization, tenant isolation, the version check, field
+	// roles, audit and the outbox event all apply per record exactly as they
+	// do for a single delete. WithTx is reentrant, so each Execute joins
+	// this transaction rather than opening its own — which is what makes a
+	// single stale version roll the entire batch back.
 	deleted := 0
 	err := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
-		for _, id := range ids {
-			// nil expectation: see the comment above. A filter-style sweep
-			// over explicit ids has read no particular row, matching
-			// BulkUpdate.
-			if err := h.svc.Delete(txCtx, id, actor, nil); err != nil {
-				return &batchDeleteError{id: id, err: err}
+		for _, t := range targets {
+			version := t.version
+			if _, err := h.exec().Execute(txCtx, service.Command{
+				Entity:             h.schema.QualifiedName,
+				Operation:          service.OpDelete,
+				ID:                 t.id,
+				ExpectedRowVersion: &version,
+			}); err != nil {
+				return &batchDeleteError{id: t.id, err: err}
 			}
 			deleted++
 		}
@@ -446,11 +467,15 @@ func (h *EntityHandler) DeleteBatch(c *fiber.Ctx) error {
 	return c.JSON(response.Success{Data: map[string]any{"deleted": deleted}})
 }
 
-// batchIDs unmarshals DeleteBatch's "ids" field from either a real JSON
-// array of strings or a single comma-joined string — see DeleteBatch's own
-// doc comment for why both are accepted. Empty elements from stray
-// whitespace/commas (e.g. a trailing comma) are dropped rather than turned
-// into a confusing "not a valid UUID: " error for an empty string.
+// batchDeleteRecord is one entry of a version-aware batch delete.
+type batchDeleteRecord struct {
+	ID string `json:"id"`
+	// RowVersion is a pointer so that "absent" is distinguishable from
+	// "zero": a caller who omits it must be told, not silently given a
+	// version no persisted row can hold.
+	RowVersion *int64 `json:"row_version"`
+}
+
 type batchIDs []string
 
 func (b *batchIDs) UnmarshalJSON(data []byte) error {

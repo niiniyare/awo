@@ -322,34 +322,27 @@ func readAllString(t *testing.T, r io.Reader) string {
 
 // ── Batch delete ────────────────────────────────────────────────────────────
 
-// TestLifecycle_HTTP_BatchDeleteRefusedForProfiledEntity records the one
-// mutation route that does not go through the executor, and proves it refuses
-// the case where that matters.
+// TestLifecycle_HTTP_BatchDeleteIsVersionAware replaces the earlier test that
+// asserted batch delete refused lifecycle entities outright.
 //
-// Batch delete carries a list of bare ids and no versions. The executor
-// requires an expected row_version for a delete and refuses a missing one
-// rather than defaulting it, so routing a batch through it would mean
-// weakening that invariant for every caller. Instead the route refuses an
-// entity with a lifecycle outright: deleting a submitted document by id, with
-// no version and no state check, is precisely the hole the executor closes.
-func TestLifecycle_HTTP_BatchDeleteRefusedForProfiledEntity(t *testing.T) {
+// That refusal existed because the route deleted without any expected
+// row_version, which made it the one mutation path that could lose a
+// concurrent update. Now every batch entry carries a version and each delete
+// goes through the executor, so batch delete has parity with single delete
+// and the blanket refusal is no longer the right answer — a profiled entity
+// is deletable exactly as it is one at a time.
+func TestLifecycle_HTTP_BatchDeleteIsVersionAware(t *testing.T) {
 	h := setupLifecycle(t)
 	doc := h.lcCreate(t, "batch-target")
 
 	status, body := h.do(t, http.MethodDelete, h.basePath, h.tokenA, h.tenantA.String(),
-		fmt.Sprintf(`{"ids":[%q]}`, doc.ID))
-
-	assert.Equal(t, http.StatusNotFound, status,
-		"batch delete must refuse an entity with a lifecycle rather than bypass the "+
-			"state and version checks: %s", body)
-	assert.Contains(t, body, "invalid_operation")
-	assert.Contains(t, body, "row_version",
-		"the refusal should say why, and what to do instead")
+		fmt.Sprintf(`{"records":[{"id":%q,"row_version":%d}]}`, doc.ID, doc.RowVersion))
+	require.Equal(t, http.StatusOK, status, body)
 
 	var stored int
 	require.NoError(t, testdb.QueryRowSQL(t, h.pool,
 		`SELECT COUNT(*) FROM `+lcEntity+` WHERE id = $1`, doc.ID).Scan(&stored))
-	assert.Equal(t, 1, stored, "the refused batch must not have deleted anything")
+	assert.Equal(t, 0, stored, "the versioned batch delete must have removed the record")
 }
 
 // ── Custom action handler limits ────────────────────────────────────────────
@@ -616,4 +609,120 @@ func TestLifecycle_HTTP_SameVersionSubmittedManyTimesAdvancesOnce(t *testing.T) 
 	assert.Equal(t, "submitted", stored)
 	assert.Equal(t, doc.RowVersion+1, version,
 		"the state must have advanced exactly once, not once per request")
+}
+
+// ── Version-aware batch delete ──────────────────────────────────────────────
+
+// TestBatchDelete_PG_VersionAware covers the route end to end against real
+// PostgreSQL: every entry carries an expectation, each delete goes through
+// the executor, and a single stale version rolls the whole batch back.
+func TestBatchDelete_PG_VersionAware(t *testing.T) {
+	t.Run("succeeds when every version is current", func(t *testing.T) {
+		h := setupLifecycle(t)
+		a := h.lcCreate(t, "batch-a")
+		b := h.lcCreate(t, "batch-b")
+
+		auditBefore := h.countIdem(t, "platform_audit_log")
+		outboxBefore := h.countIdem(t, "events_outbox")
+
+		status, body := h.do(t, http.MethodDelete, h.basePath, h.tokenA, h.tenantA.String(),
+			fmt.Sprintf(`{"records":[{"id":%q,"row_version":%d},{"id":%q,"row_version":%d}]}`,
+				a.ID, a.RowVersion, b.ID, b.RowVersion))
+		require.Equal(t, http.StatusOK, status, body)
+		assert.Contains(t, body, `"deleted":2`)
+
+		for _, id := range []string{a.ID, b.ID} {
+			var n int
+			require.NoError(t, testdb.QueryRowSQL(t, h.pool,
+				`SELECT COUNT(*) FROM `+lcEntity+` WHERE id = $1`, id).Scan(&n))
+			assert.Equal(t, 0, n, "record %s must be gone", id)
+		}
+		assert.Greater(t, h.countIdem(t, "platform_audit_log"), auditBefore,
+			"each delete must be audited")
+		assert.Greater(t, h.countIdem(t, "events_outbox"), outboxBefore,
+			"each delete must emit an outbox event")
+	})
+
+	t.Run("refuses a missing version without deleting anything", func(t *testing.T) {
+		h := setupLifecycle(t)
+		doc := h.lcCreate(t, "needs-version")
+
+		status, body := h.do(t, http.MethodDelete, h.basePath, h.tokenA, h.tenantA.String(),
+			fmt.Sprintf(`{"records":[{"id":%q}]}`, doc.ID))
+		assert.Equal(t, http.StatusUnprocessableEntity, status, body)
+		assert.Contains(t, body, "row_version")
+
+		var n int
+		require.NoError(t, testdb.QueryRowSQL(t, h.pool,
+			`SELECT COUNT(*) FROM `+lcEntity+` WHERE id = $1`, doc.ID).Scan(&n))
+		assert.Equal(t, 1, n, "nothing may be deleted when the request is refused")
+	})
+
+	t.Run("refuses a stale version", func(t *testing.T) {
+		h := setupLifecycle(t)
+		doc := h.lcCreate(t, "stale")
+		stale := doc.RowVersion
+
+		// Move it, so the held version is superseded.
+		status, body := h.do(t, http.MethodPatch, h.basePath+"/"+doc.ID, h.tokenA,
+			h.tenantA.String(), `{"label":"moved"}`)
+		require.Equal(t, http.StatusOK, status, body)
+
+		status, body = h.do(t, http.MethodDelete, h.basePath, h.tokenA, h.tenantA.String(),
+			fmt.Sprintf(`{"records":[{"id":%q,"row_version":%d}]}`, doc.ID, stale))
+		assert.Equal(t, http.StatusConflict, status,
+			"a stale version must be refused: %s", body)
+
+		var n int
+		require.NoError(t, testdb.QueryRowSQL(t, h.pool,
+			`SELECT COUNT(*) FROM `+lcEntity+` WHERE id = $1`, doc.ID).Scan(&n))
+		assert.Equal(t, 1, n, "the record must survive a refused delete")
+	})
+
+	// The reason batch delete is one transaction: a partially applied batch
+	// is the worst outcome, because the caller cannot tell which half ran.
+	t.Run("one stale version rolls the whole batch back", func(t *testing.T) {
+		h := setupLifecycle(t)
+		good := h.lcCreate(t, "good")
+		bad := h.lcCreate(t, "bad")
+		staleForBad := bad.RowVersion
+
+		status, body := h.do(t, http.MethodPatch, h.basePath+"/"+bad.ID, h.tokenA,
+			h.tenantA.String(), `{"label":"moved"}`)
+		require.Equal(t, http.StatusOK, status, body)
+
+		auditBefore := h.countIdem(t, "platform_audit_log")
+		outboxBefore := h.countIdem(t, "events_outbox")
+
+		// good first, so it would already have been deleted when bad fails.
+		status, body = h.do(t, http.MethodDelete, h.basePath, h.tokenA, h.tenantA.String(),
+			fmt.Sprintf(`{"records":[{"id":%q,"row_version":%d},{"id":%q,"row_version":%d}]}`,
+				good.ID, good.RowVersion, bad.ID, staleForBad))
+		assert.Equal(t, http.StatusConflict, status, body)
+
+		var n int
+		require.NoError(t, testdb.QueryRowSQL(t, h.pool,
+			`SELECT COUNT(*) FROM `+lcEntity+` WHERE id = $1`, good.ID).Scan(&n))
+		assert.Equal(t, 1, n,
+			"the record whose version was current must be restored: the batch is all-or-nothing")
+
+		assert.Equal(t, auditBefore, h.countIdem(t, "platform_audit_log"),
+			"a rolled-back batch must leave no audit record claiming a delete happened")
+		assert.Equal(t, outboxBefore, h.countIdem(t, "events_outbox"),
+			"and no outbox event a consumer would act on")
+	})
+
+	t.Run("refuses an unauthorized caller", func(t *testing.T) {
+		h := setupLifecycle(t)
+		doc := h.lcCreate(t, "protected")
+
+		status, body := h.do(t, http.MethodDelete, h.basePath, h.tokenNP, h.tenantA.String(),
+			fmt.Sprintf(`{"records":[{"id":%q,"row_version":%d}]}`, doc.ID, doc.RowVersion))
+		assert.Equal(t, http.StatusForbidden, status, body)
+
+		var n int
+		require.NoError(t, testdb.QueryRowSQL(t, h.pool,
+			`SELECT COUNT(*) FROM `+lcEntity+` WHERE id = $1`, doc.ID).Scan(&n))
+		assert.Equal(t, 1, n)
+	})
 }
