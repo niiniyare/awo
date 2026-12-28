@@ -68,6 +68,7 @@ var infrastructureTables = map[string]string{
 	"schema_migrations":             "golang-migrate's own version ledger",
 	"awo_naming_series":             "naming-series counter table, bootstrap-owned (migration/bootstrap/002)",
 	"events_outbox":                 "transactional outbox; written by events/outbox, not an entity (ADR-025)",
+	"platform_idempotency_key":      "idempotency claims; written by contrib/pgx.IdempotencyStore inside the mutation transaction, not an entity (ADR-027)",
 	"casbin_rule":                   "Casbin policy storage, written by the Casbin adapter",
 	"platform_audit_log":            "append-only partitioned audit log; written by audit.TransactionalWriter (ADR-018)",
 	"platform_audit_log_default":    "partition of platform_audit_log",

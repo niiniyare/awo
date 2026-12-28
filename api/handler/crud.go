@@ -6,6 +6,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -21,7 +22,9 @@ import (
 	"awo.so/awo/def"
 	"awo.so/awo/driver"
 	"awo.so/awo/filter"
+	"awo.so/awo/idempotency"
 	"awo.so/awo/runtime"
+	"awo.so/awo/runtime/tenant"
 )
 
 // EntityHandler handles CRUD + action operations for a single entity type.
@@ -29,6 +32,13 @@ type EntityHandler struct {
 	schema  *compiler.EntitySchema
 	svc     *service.EntityService
 	actions *service.ActionContextFactory
+
+	// idem is the idempotency store. Nil disables idempotency, which is the
+	// correct default for a deployment that has not run the migration yet:
+	// a request carrying the header is then refused rather than silently
+	// executed twice, because answering "I honoured your key" when nothing
+	// recorded it is the one response that cannot be retried safely.
+	idem idempotency.Store
 }
 
 // NewEntityHandler creates a handler for the given entity schema. actions is
@@ -38,6 +48,153 @@ type EntityHandler struct {
 // can reach any other registered entity via Repo(entityName).
 func NewEntityHandler(schema *compiler.EntitySchema, svc *service.EntityService, actions *service.ActionContextFactory) *EntityHandler {
 	return &EntityHandler{schema: schema, svc: svc, actions: actions}
+}
+
+// WithIdempotency attaches the store that makes a repeated request produce
+// one effect. Returns the handler for chaining.
+func (h *EntityHandler) WithIdempotency(store idempotency.Store) *EntityHandler {
+	h.idem = store
+	return h
+}
+
+// idempotencyHeader is the client-supplied key (ADR-027, unchanged from the
+// Redis-backed design it replaces).
+const idempotencyHeader = "X-Idempotency-Key"
+
+// replayHeader marks a response served from a stored result rather than
+// freshly executed, so a client can tell the two apart.
+const replayHeader = "X-Idempotency-Replay"
+
+// maxIdempotencyKeyLen bounds the stored key. The column is VARCHAR(255);
+// refusing a longer key with a clear message beats a database error.
+const maxIdempotencyKeyLen = 255
+
+// idempotentCreate runs a create under the caller's idempotency key.
+//
+// Everything happens in ONE transaction: the claim, the insert, its audit
+// record, its outbox event and the stored result. repo.WithTx is reentrant,
+// so svc.Create joins this transaction rather than opening a second one —
+// which is what makes "the business effect and the record of it agree" true
+// by construction rather than by timing.
+func (h *EntityHandler) idempotentCreate(
+	c *fiber.Ctx, body map[string]any, actor *def.Actor, key string,
+) error {
+	if h.idem == nil {
+		return h.handleError(c, &runtime.BusinessError{
+			Code: "idempotency.not_configured",
+			Message: "this server cannot honour " + idempotencyHeader +
+				"; retry without it only if a duplicate is acceptable",
+			Status: 501,
+		})
+	}
+	if len(key) > maxIdempotencyKeyLen {
+		return h.handleError(c, &runtime.ValidationError{Fields: map[string]string{
+			idempotencyHeader: fmt.Sprintf("must be at most %d characters", maxIdempotencyKeyLen),
+		}})
+	}
+
+	tc, ok := tenant.TryFromContext(c.UserContext())
+	if !ok {
+		return h.handleError(c, &runtime.BusinessError{
+			Code:    "idempotency.no_tenant",
+			Message: "idempotency requires a resolved tenant",
+			Status:  500,
+		})
+	}
+	if actor == nil || actor.UserID == uuid.Nil {
+		// The actor scopes the stored response. Without an authenticated
+		// principal there is nothing to scope it to, and replaying across
+		// principals is the one thing this must never do.
+		return h.handleError(c, &runtime.BusinessError{
+			Code:    "idempotency.no_actor",
+			Message: "idempotency requires an authenticated principal",
+			Status:  401,
+		})
+	}
+
+	id := idempotency.Identity{
+		TenantID: tc.TenantID,
+		ActorID:  actor.UserID,
+		// Operation, not just entity: the same key against create and
+		// cancel are different requests.
+		Operation: h.schema.QualifiedName + ":create",
+		Key:       key,
+	}
+	hash := idempotency.Fingerprint(body)
+
+	var (
+		created  *def.EntityRecord
+		replayed *idempotency.Record
+		conflict *idempotency.Record
+	)
+	err := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
+		outcome, rec, err := h.idem.Claim(txCtx, id, hash, idempotency.DefaultTTL)
+		if err != nil {
+			return err
+		}
+		switch outcome {
+		case idempotency.OutcomeReplay:
+			replayed = rec
+			return nil
+		case idempotency.OutcomeConflict:
+			conflict = rec
+			return nil
+		case idempotency.OutcomeInProgress:
+			return &runtime.BusinessError{
+				Code:    "idempotency.in_progress",
+				Message: "a request with this key is still being processed; retry shortly",
+				Status:  409,
+			}
+		}
+
+		created, err = h.svc.Create(txCtx, body, actor)
+		if err != nil {
+			return err
+		}
+		result, err := json.Marshal(h.recordToResponse(created))
+		if err != nil {
+			return fmt.Errorf("idempotency: encode result: %w", err)
+		}
+		return h.idem.Complete(txCtx, id, fiber.StatusCreated, result)
+	})
+	if err != nil {
+		return h.handleError(c, err)
+	}
+
+	switch {
+	case conflict != nil:
+		return h.handleError(c, &runtime.ConflictError{
+			EntityName: h.schema.QualifiedName,
+			ID:         key,
+		})
+	case replayed != nil:
+		// The stored body is replayed verbatim. It was produced by
+		// recordToResponse for this same principal, so Sensitive fields were
+		// already stripped before storage — a replay cannot widen what the
+		// original response disclosed.
+		c.Set(replayHeader, "true")
+		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+		status := replayed.StatusCode
+		if status == 0 {
+			status = fiber.StatusCreated
+		}
+		return c.Status(status).Send(replayedEnvelope(replayed.Result))
+	}
+	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: h.recordToResponse(created)})
+}
+
+// replayedEnvelope wraps a stored result in the standard success envelope,
+// so a replay is byte-shaped like the original response rather than a
+// differently-shaped payload the client has to special-case.
+func replayedEnvelope(result []byte) []byte {
+	if len(result) == 0 {
+		result = []byte("null")
+	}
+	out := make([]byte, 0, len(result)+12)
+	out = append(out, []byte(`{"data":`)...)
+	out = append(out, result...)
+	out = append(out, '}')
+	return out
 }
 
 // List handles GET /api/v1/entities/:entity
@@ -131,6 +288,9 @@ func (h *EntityHandler) Create(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
 			Fields: map[string]string{"_body": "invalid JSON"},
 		}))
+	}
+	if key := strings.TrimSpace(c.Get(idempotencyHeader)); key != "" {
+		return h.idempotentCreate(c, body, actorFromContext(c), key)
 	}
 	created, err := h.svc.Create(c.UserContext(), body, actorFromContext(c))
 	if err != nil {

@@ -51,6 +51,10 @@ import (
 
 	// Cross-cutting: adds row_version to every entity table (priority 51).
 	_ "awo.so/awo/migration/rowversion"
+
+	// Kernel execution infrastructure: the idempotency claim table
+	// (priority 52).
+	_ "awo.so/awo/migration/idempotency"
 )
 
 func runMigrate(args []string) error {

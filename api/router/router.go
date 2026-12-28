@@ -266,6 +266,12 @@ func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOpti
 		svc := service.NewEntityService(es, repo, pipeline).WithPublisher(pub).WithLinkResolver(opts.LinkResolver)
 		actionRuntimes.Register(svc)
 		h := handler.NewEntityHandler(es, svc, actionRuntimes)
+		// Idempotency needs a pool to reach platform_idempotency_key. With
+		// no pool the handler refuses a request carrying the header rather
+		// than executing it unguarded — see EntityHandler.idempotentCreate.
+		if opts.Pool != nil {
+			h = h.WithIdempotency(contrib.NewIdempotencyStore(opts.Pool))
+		}
 
 		// RoutePrefix is already the full path "/api/v1/{module}/{resource}".
 		// Fiber groups interpret the path relative to the app, not the parent group,

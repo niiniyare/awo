@@ -31,6 +31,12 @@ var phase0RegisteredModules = map[string]bool{
 	// leaving it in the subset would make topoSort refuse a dependency set
 	// the subset deliberately omits.
 	"rowversion": true,
+	// idempotency (priority 52) is later again. Left in the subset it lifts
+	// the simulated pre-Phase-0 watermark to 52001, above every Phase 0
+	// module, so `migrate up` would skip them and the two paths would
+	// diverge — which is the very defect this test exists to catch, reported
+	// against the wrong cause.
+	"idempotency": true,
 }
 
 // TestUpgradePath_ExistingDatabaseConvergesWithFreshInstall is the regression
