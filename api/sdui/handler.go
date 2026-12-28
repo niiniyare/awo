@@ -200,7 +200,7 @@ func New(schema *compiler.CompiledSchema, eng *engine.Engine, evaluator auth.Pol
 		schema:    schema,
 		engine:    eng,
 		evaluator: evaluator,
-		grants:    adapt.BuildGrantIndex(schema.CapabilityGrants),
+		grants:    adapt.BuildGrantIndex(schema.PermissionGrants),
 		schemaFPs: fps,
 		// Noop defaults — never nil; simplifies nil-guard-free provider calls.
 		settings: noopSettingsProvider{},

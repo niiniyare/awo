@@ -212,7 +212,7 @@ VALUES ('%s','%s','%s', 99.00, 'supplies', '%s');`,
 		// exempt from authorization.
 		{Role: role, Permission: "iam.user.read"},
 	}
-	evaluator, err := auth.NewCasbinEvaluator(schema.CapabilityGrants, rolePerms)
+	evaluator, err := auth.NewCasbinEvaluator(schema.PermissionGrants, rolePerms)
 	require.NoError(t, err)
 
 	tokenA := "sdui-a-" + strings.ReplaceAll(uuid.New().String(), "-", "")

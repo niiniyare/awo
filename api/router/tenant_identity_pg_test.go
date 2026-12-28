@@ -279,7 +279,7 @@ func setupIdentityHarnessFor(
 		{Role: role, Permission: perm("update")},
 		{Role: role, Permission: perm("delete")},
 	}
-	evaluator, err := auth.NewCasbinEvaluator(schema.CapabilityGrants, rolePerms)
+	evaluator, err := auth.NewCasbinEvaluator(schema.PermissionGrants, rolePerms)
 	require.NoError(t, err)
 
 	userA := uuid.New()

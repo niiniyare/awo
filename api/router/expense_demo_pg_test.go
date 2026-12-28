@@ -130,7 +130,7 @@ VALUES ('%s','%s','%s', 4242.00, 'other', 'approved', '%s');`,
 		{Role: role, Permission: "business.expense.delete"},
 		{Role: role, Permission: "iam.user.read"}, // the Link picker searches users
 	}
-	evaluator, err := auth.NewCasbinEvaluator(schema.CapabilityGrants, rolePerms)
+	evaluator, err := auth.NewCasbinEvaluator(schema.PermissionGrants, rolePerms)
 	require.NoError(t, err)
 
 	tokenA := "demo-" + strings.ReplaceAll(uuid.New().String(), "-", "")

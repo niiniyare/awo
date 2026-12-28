@@ -229,10 +229,10 @@ type permissionEntry struct {
 }
 
 // listPermissions handles GET /api/v1/meta/permissions.
-// Returns all CapabilityGrants (permission identifier → entity + action).
+// Returns all PermissionGrants (permission identifier → entity + action).
 func (h *Handler) listPermissions(c *fiber.Ctx) error {
-	items := make([]permissionEntry, 0, len(h.schema.CapabilityGrants))
-	for _, g := range h.schema.CapabilityGrants {
+	items := make([]permissionEntry, 0, len(h.schema.PermissionGrants))
+	for _, g := range h.schema.PermissionGrants {
 		items = append(items, permissionEntry{
 			Permission: g.Permission,
 			Entity:     g.Entity,

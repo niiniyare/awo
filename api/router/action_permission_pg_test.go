@@ -16,7 +16,7 @@ import (
 // for one decision, and the compiler read only the second.
 // PermissionSet.Actions' own doc comment says "the framework verifies the
 // caller holds the permission declared on ActionDef.Permission", which was
-// not what happened: emitCapabilityGrants iterated PermissionSet.Actions
+// not what happened: emitPermissionGrants iterated PermissionSet.Actions
 // alone, so an entity declaring Permission on the ActionDef and nothing in
 // the map produced no grant at all. The route was still mounted with a
 // permission check, which then could not pass for anyone — the action was
