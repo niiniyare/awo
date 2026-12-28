@@ -1241,31 +1241,42 @@ func (g *EntityGenerator) buildListActions(schema EntitySchema, ctx sduictx.Gene
 
 	// ── Bulk actions (Scope: "bulk") ───────────────────────────────────────────
 	//
-	// A prior version emitted a "Delete selected" action calling "DELETE "
-	// + schema.ListURL (no /:id) when no such route existed on the backend
-	// at all — removed at the time rather than shipping a button that
-	// always failed. api/router now registers a real
-	// "DELETE {module}/{resource}" route (api/handler.EntityHandler.
-	// DeleteBatch) composed from the exact same per-record
-	// EntityService.Delete path as the row-scoped delete action above, run
-	// once per selected id inside one transaction — same authorization,
-	// tenant/org scope, lifecycle enforcement, and audit trail as a single
-	// delete, no new mechanism. The renderer (sdui/amis) is responsible for
-	// mapping the selected ids into this action's request body — the
-	// generator only states that a bulk-delete endpoint exists at this URL.
-	if perm := schema.Permissions["delete"]; perm == "" || ctx.Viewer.HasPermission(perm) {
-		out = append(out, &widget.ActionNode{
-			ID:          "bulk-delete",
-			Label:       "Delete selected",
-			ActionType:  "ajax",
-			Level:       "danger",
-			API:         "DELETE:" + schema.ListURL,
-			ConfirmText: "Delete all selected records? This cannot be undone.",
-			Icon:        "trash",
-			Scope:       "bulk",
-		})
-	}
-
+	// No bulk-delete action is generated, deliberately.
+	//
+	// The endpoint exists and works — api/handler.EntityHandler.DeleteBatch,
+	// one transaction, every record through the executor. What it now
+	// requires is a row_version per record:
+	//
+	//	{"records": [{"id": "<uuid>", "row_version": <n>}, ...]}
+	//
+	// The unversioned {"ids": [...]} shape it used to accept is refused with
+	// 422, because serving it would mean deleting without a concurrency
+	// check — the one unprotected mutation path K1-3 closed.
+	//
+	// The renderer previously mapped this action's body with amis's
+	// "${ids}" bulk token, which produces exactly that refused shape. So the
+	// generated button would now fail every time it was pressed, and a
+	// button that always 422s is worse than no button: the user cannot tell
+	// a permission problem from a contract problem.
+	//
+	// Emitting a version-aware mapping instead would need amis to expose the
+	// selected ROWS (not just their ids) in a bulk action's request data —
+	// "${selectedItems}" or equivalent. That could not be verified for the
+	// served amis 6.7.0 in this environment: the SDK is fetched from a CDN
+	// at runtime, there is no browser here, and the only local bundle is
+	// 6.13.0, which ADR-026 states carries no authority over the served
+	// application. The same limit is already recorded for the simpler
+	// "${ids}" question in api/handler's batch-delete tests.
+	//
+	// Re-enabling this needs one piece of evidence: confirmation, against
+	// amis 6.7.0 in a browser, that a bulk action's api data scope contains
+	// the selected rows including row_version. With that, emit
+	//
+	//	"data": {"records": "${selectedItems}"}
+	//
+	// and the handler will bind id and row_version from each row, ignoring
+	// the other columns. Until then the API is reachable by a client that
+	// sends the documented shape, and the generated UI does not pretend to.
 	return out
 }
 

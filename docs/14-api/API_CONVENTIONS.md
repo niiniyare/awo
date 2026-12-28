@@ -32,6 +32,68 @@ This document specifies the URL structure, HTTP methods, response envelope, stat
 | `POST` | `/api/v1/entities/{type}` | Create record |
 | `PATCH` | `/api/v1/entities/{type}/{id}` | Update record (partial) |
 | `DELETE` | `/api/v1/entities/{type}/{id}` | Delete record |
+| `DELETE` | `/api/v1/entities/{type}` | Delete several records (all-or-nothing) |
+
+### 2.1 Optimistic concurrency (`row_version`)
+
+Every entity table carries a framework-managed `row_version`. It is returned
+on every record and **required on every write that changes an existing
+record**: update, delete, and any lifecycle action that moves the document.
+
+A missing expectation is refused with `422`, not defaulted — defaulting it
+would silently restore last-write-wins for any caller that forgot the field.
+A mismatch is refused with `409 conflict`, naming both the expected and the
+current version so the client knows to re-read.
+
+`row_version` is framework-managed: a client may read it and echo it back,
+but may never set it. Sending it as an ordinary field value is refused.
+
+```http
+PATCH /api/v1/finance/invoices/<id>
+{"row_version": 3, "description": "revised"}
+
+DELETE /api/v1/finance/invoices/<id>
+{"row_version": 3}
+```
+
+A `DELETE` carrying a body is unusual but deliberate: a query parameter would
+put a concurrency token into access logs and browser history.
+
+### 2.2 Batch delete
+
+Batch delete takes one entry per record, each with its own expectation:
+
+```http
+DELETE /api/v1/finance/invoices
+{"records": [
+  {"id": "0f8c...", "row_version": 3},
+  {"id": "7a21...", "row_version": 1}
+]}
+```
+
+- Every entry **must** carry `row_version`. One entry without it is one
+  unprotected delete inside an otherwise protected batch, so the whole
+  request is refused with `422`.
+- The batch is **all-or-nothing**: a single stale version rolls back every
+  delete in the request, along with their audit records and outbox events.
+  A partially applied batch is the worst outcome, because the caller cannot
+  tell which half ran.
+- Each record goes through the same executor path as a single delete, so
+  authorization, tenant isolation, field roles, audit and outbox apply per
+  record.
+- Maximum 200 records per request.
+
+The former unversioned shape — `{"ids": ["...", "..."]}`, including the
+comma-joined string form — is **no longer accepted** and is refused with
+`422`. There is no compatibility mode: serving it would mean deleting without
+a concurrency check.
+
+> **Generated UI.** The SDUI list view does not render a bulk-delete button.
+> amis's `${ids}` bulk token produces exactly the unversioned shape above, and
+> whether amis 6.7.0 can supply the selected rows with their versions could
+> not be verified. A button that always returns 422 is worse than none, so it
+> is omitted; per-record delete is unaffected. See
+> `sdui/generator/generator.go` for what re-enabling it requires.
 
 ---
 

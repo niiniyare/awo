@@ -456,13 +456,17 @@ func TestGenerator_ListActions_RowScopedActions(t *testing.T) {
 	if scopeCounts["row"] < 3 {
 		t.Errorf("expected at least 3 row-scoped actions (view/edit/delete), got %d", scopeCounts["row"])
 	}
-	// A real bulk-delete action is now expected: api/router registers a
-	// genuine "DELETE {module}/{resource}" route (EntityHandler.DeleteBatch)
-	// composed from the same per-record EntityService.Delete path, see
-	// api/service/entity_batch_delete_pg_test.go for the real-Postgres
-	// atomicity/authorization/tenant-isolation/lifecycle proof.
-	if scopeCounts["bulk"] < 1 {
-		t.Errorf("expected at least 1 bulk-scoped action (bulk delete), got %d", scopeCounts["bulk"])
+	// No bulk action is generated. The DeleteBatch endpoint now requires a
+	// row_version per record, and amis's "${ids}" bulk token produces the
+	// unversioned shape the handler refuses with 422 — so the button would
+	// fail every time it was pressed. Whether amis 6.7.0 can supply the
+	// selected rows (with their versions) in a bulk action's request data
+	// could not be verified in this environment; see generator.go's comment
+	// where the action used to be emitted for exactly what re-enabling it
+	// requires.
+	if scopeCounts["bulk"] != 0 {
+		t.Errorf("expected no bulk-scoped action while the version-aware mapping is "+
+			"unverified, got %d", scopeCounts["bulk"])
 	}
 	if scopeCounts["toolbar"] < 1 {
 		t.Errorf("expected at least 1 toolbar-scoped action (create), got %d", scopeCounts["toolbar"])
@@ -687,5 +691,58 @@ func TestGenerator_FieldTypeMapping(t *testing.T) {
 		if got := kinds[name]; got != want {
 			t.Errorf("field %q: kind=%q want %q", name, got, want)
 		}
+	}
+}
+
+// TestGenerator_NoBulkDeleteWhileMappingUnverified pins the deliberate
+// absence of a generated bulk-delete button, with the reason, so that
+// restoring it is a decision rather than an accident.
+//
+// DeleteBatch requires a row_version per record. amis's "${ids}" bulk token
+// produces the unversioned shape the handler refuses with 422, so the button
+// would fail on every press — and a control that always fails is worse than
+// an absent one, because the user cannot tell a permission problem from a
+// contract problem. Whether amis 6.7.0 exposes the selected ROWS (with their
+// versions) in a bulk action's request data could not be verified here: the
+// SDK is loaded from a CDN at runtime, there is no browser in this
+// environment, and the only local bundle is 6.13.0, which ADR-026 states
+// carries no authority over the served application.
+func TestGenerator_NoBulkDeleteWhileMappingUnverified(t *testing.T) {
+	g := generator.New()
+	// A viewer holding every permission, including delete: the absence must
+	// not be mistaken for a permission filter.
+	viewer := &stubViewer{perms: map[string]bool{
+		"finance.invoice.create": true,
+		"finance.invoice.read":   true,
+		"finance.invoice.update": true,
+		"finance.invoice.delete": true,
+	}}
+	root, err := g.Generate(makeSchemaWithUIPrefix(), makeCtx(sduictx.ViewModeList, viewer))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, a := range root.Children[0].Actions {
+		if a.Scope == "bulk" {
+			t.Errorf("a bulk-scoped action %q is generated: it would submit amis's "+
+				"unversioned ${ids} shape, which DeleteBatch refuses with 422", a.ID)
+		}
+		if a.ID == "bulk-delete" {
+			t.Errorf("the bulk-delete action is back; see generator.go for what " +
+				"re-enabling it requires")
+		}
+	}
+
+	// The row-scoped delete must survive: single-record deletion is
+	// unaffected and remains the supported way to delete from the UI.
+	var hasRowDelete bool
+	for _, a := range root.Children[0].Actions {
+		if a.ID == "delete" && a.Scope == "row" {
+			hasRowDelete = true
+		}
+	}
+	if !hasRowDelete {
+		t.Error("the row-scoped delete action must remain: disabling the bulk button " +
+			"must not remove the per-record delete a viewer with permission still has")
 	}
 }
