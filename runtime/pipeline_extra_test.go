@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"awo.so/awo/audit"
@@ -113,25 +114,75 @@ func TestPipeline_ValidateFields_Passes_WhenValid(t *testing.T) {
 
 // TestPipeline_NamingSeries_SkippedWhenNilTenantID verifies applyNamingSeries
 // exits early when TenantID is zero.
-func TestPipeline_NamingSeries_SkippedWhenNilService(t *testing.T) {
+// TestPipeline_NamingSeries_RefusedWhenNilService replaces
+// TestPipeline_NamingSeries_SkippedWhenNilService, which asserted that a
+// create succeeded without allocating when no service was attached.
+//
+// That was the defect, not the contract: WithNamingService had no callers
+// anywhere, so p.naming was always nil, and every entity declaring a series
+// persisted an empty identifier with no error and no log line. A document
+// numbered by nothing is not a document the business can refer to, so the
+// create is refused and says which field it could not allocate (K0-7).
+func TestPipeline_NamingSeries_RefusedWhenNilService(t *testing.T) {
 	fields := []def.FieldDef{
 		{Name: "number", Type: def.FieldTypeNamingSeries, Series: "W-{SEQ:5}"},
 	}
 	schema := buildPipelineSchema(fields, def.HookSet{})
-	// No naming service attached — applyNamingSeries guarded by p.naming != nil.
 	p := NewPipeline(schema, audit.NoopAuditWriter{})
 
-	record, err := p.RunBeforeCreate(&CreateContext{
+	_, err := p.RunBeforeCreate(&CreateContext{
 		Ctx:        context.Background(),
 		EntityName: "test_widget",
 		Data:       map[string]any{"number": ""},
 		Actor:      &def.Actor{},
 	})
-	// Should succeed without allocating: no naming service registered.
-	if err != nil {
-		t.Fatalf("unexpected error with no naming service: %v", err)
+	if err == nil {
+		t.Fatal("RunBeforeCreate succeeded with no naming-series allocator: the record " +
+			"would persist with an empty identifier")
 	}
-	_ = record
+	if !strings.Contains(err.Error(), "number") {
+		t.Errorf("the error must name the field it could not allocate; got %v", err)
+	}
+}
+
+// TestPipeline_NamingSeries_NoServiceIsFineWithoutSeriesFields pins the
+// narrowness of the refusal: a deployment with no allocator still writes
+// every entity that does not declare a series.
+func TestPipeline_NamingSeries_NoServiceIsFineWithoutSeriesFields(t *testing.T) {
+	schema := buildPipelineSchema([]def.FieldDef{{Name: "name", Type: def.FieldTypeData}}, def.HookSet{})
+	p := NewPipeline(schema, audit.NoopAuditWriter{})
+
+	if _, err := p.RunBeforeCreate(&CreateContext{
+		Ctx:        context.Background(),
+		EntityName: "test_widget",
+		Data:       map[string]any{"name": "x"},
+		Actor:      &def.Actor{},
+	}); err != nil {
+		t.Fatalf("an entity with no NamingSeries field must be unaffected: %v", err)
+	}
+}
+
+// TestPipeline_NamingSeries_CallerSuppliedValueNeedsNoAllocator covers the
+// other way a create can legitimately proceed without a counter.
+func TestPipeline_NamingSeries_CallerSuppliedValueNeedsNoAllocator(t *testing.T) {
+	fields := []def.FieldDef{
+		{Name: "number", Type: def.FieldTypeNamingSeries, Series: "W-{SEQ:5}"},
+	}
+	schema := buildPipelineSchema(fields, def.HookSet{})
+	p := NewPipeline(schema, audit.NoopAuditWriter{})
+
+	rec, err := p.RunBeforeCreate(&CreateContext{
+		Ctx:        context.Background(),
+		EntityName: "test_widget",
+		Data:       map[string]any{"number": "W-00042"},
+		Actor:      &def.Actor{},
+	})
+	if err != nil {
+		t.Fatalf("a caller-supplied series value needs no allocation: %v", err)
+	}
+	if got := rec.GetString("number"); got != "W-00042" {
+		t.Errorf("number = %q, want the caller's own value preserved", got)
+	}
 }
 
 // TestPipeline_UnknownEntity_ReturnsError verifies lookupSchema returns error.

@@ -24,7 +24,6 @@ import (
 	_ "awo.so/awo/platform/iam"
 	_ "awo.so/awo/platform/mail"
 	_ "awo.so/awo/platform/metadata"
-	_ "awo.so/awo/platform/notification"
 	_ "awo.so/awo/platform/organization"
 	_ "awo.so/awo/platform/registry"
 	_ "awo.so/awo/platform/settings"

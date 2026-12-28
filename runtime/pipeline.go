@@ -13,6 +13,7 @@ import (
 	"awo.so/awo/compiler"
 	"awo.so/awo/def"
 	"awo.so/awo/naming"
+	"awo.so/awo/runtime/tenant"
 )
 
 // Pipeline executes the entity lifecycle hook sequence for a mutation
@@ -128,14 +129,31 @@ func (p *Pipeline) RunBeforeCreate(pctx *CreateContext) (*def.EntityRecord, erro
 		},
 	}
 
+	// Carry the calling tenant onto the record before any stage reads it.
+	//
+	// Nothing set it here, and applyNamingSeries returns early on a zero
+	// TenantID — so naming-series allocation silently did nothing even once a
+	// service was attached, and the record persisted with an empty
+	// identifier. Allocation is per-tenant (two tenants must not share a
+	// counter), so the tenant has to be on the record, not merely in the
+	// context the driver later reads.
+	//
+	// TryFromContext, not FromContext: a genuinely tenant-less system call
+	// must not panic here. Such a call cannot allocate a series — there is no
+	// counter to scope — and applyNamingSeries still refuses it below.
+	if tc, ok := tenant.TryFromContext(pctx.Ctx); ok {
+		record.TenantID = tc.TenantID
+	}
+
 	// Stage 1: apply defaults for missing fields.
 	p.applyDefaults(record, es)
 
 	// Stage 1b: allocate naming-series values for unset NamingSeries fields.
-	if p.naming != nil {
-		if err := p.applyNamingSeries(pctx.Ctx, record, es); err != nil {
-			return nil, err
-		}
+	// Called unconditionally — applyNamingSeries decides whether this entity
+	// needs an allocation at all, and refuses rather than skips when it needs
+	// one it cannot make.
+	if err := p.applyNamingSeries(pctx.Ctx, record, es); err != nil {
+		return nil, err
 	}
 
 	hooks := es.Hooks
@@ -581,12 +599,44 @@ func asFloat(v any) (float64, bool) {
 	return 0, false
 }
 
+// namingSeriesUnavailable reports an error naming the first NamingSeries
+// field that still needs a value, or nil when none does.
+//
+// The distinction matters: a process with no allocator is a problem only for
+// entities that actually declare a series, and only for a create that did not
+// supply the value itself. Erroring unconditionally would refuse writes to
+// every entity in a deployment that has no series anywhere.
+func namingSeriesUnavailable(es *compiler.EntitySchema, record *def.EntityRecord, reason string) error {
+	for _, f := range es.Fields {
+		if f.Type != def.FieldTypeNamingSeries || f.Series == "" {
+			continue
+		}
+		if record.GetString(f.Name) != "" {
+			continue // caller supplied it; no allocation needed
+		}
+		return fmt.Errorf("naming_series %q: cannot allocate (%s)", f.Name, reason)
+	}
+	return nil
+}
+
 func (p *Pipeline) applyNamingSeries(ctx context.Context, record *def.EntityRecord, es *compiler.EntitySchema) error {
+	// No allocator wired. Returning nil here is what made the whole feature
+	// dead: WithNamingService had no callers, so every entity declaring a
+	// series persisted an empty identifier with no error and no log line.
+	// Refuse instead, and only when a field actually needs a value — an
+	// entity with no series fields is unaffected, so a deployment without a
+	// counter still runs unless it genuinely depends on one.
+	if p.naming == nil {
+		return namingSeriesUnavailable(es, record,
+			"no naming-series allocator is configured for this process")
+	}
+
 	tenantID := record.TenantID
 	if tenantID == uuid.Nil {
-		// Extract from context if not set on record yet (middleware sets it later).
-		// Skip silently — the driver will set tenant_id before persist.
-		return nil
+		// No tenant: nothing to scope a counter to. RunBeforeCreate puts the
+		// context tenant on the record, so reaching this means a genuinely
+		// tenant-less call.
+		return namingSeriesUnavailable(es, record, "no tenant context")
 	}
 	for _, f := range es.Fields {
 		if f.Type != def.FieldTypeNamingSeries {

@@ -61,6 +61,20 @@ var (
 		[]string{"workflow_type", "tenant"},
 	)
 
+	// OutboxNoSubscriber counts outbox events dispatched with no subscriber
+	// registered for their type. Such an event is marked delivered without
+	// anything having handled it, which is indistinguishable from success in
+	// the outbox table itself — this counter is what makes the condition
+	// visible. Lifecycle events are expected here until K2 gives each
+	// consumer its own delivery row.
+	OutboxNoSubscriber = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "outbox_no_subscriber_total",
+			Help: "Outbox events marked delivered with no subscriber registered for their type",
+		},
+		[]string{"event_type", "entity"},
+	)
+
 	// CacheHit counts cache hits by key type.
 	CacheHit = promauto.NewCounterVec(
 		prometheus.CounterOpts{

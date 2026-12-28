@@ -77,7 +77,6 @@ import (
 	// complete business capability end-to-end, not just platform scaffolding.
 	_ "awo.so/awo/examples/expense"
 	_ "awo.so/awo/examples/expense/migrations"
-	_ "awo.so/awo/platform/notification"
 	"awo.so/awo/platform/organization"
 	_ "awo.so/awo/platform/registry"
 	_ "awo.so/awo/platform/settings"

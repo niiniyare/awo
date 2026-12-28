@@ -38,6 +38,7 @@ import (
 	"awo.so/awo/def"
 	"awo.so/awo/driver"
 	"awo.so/awo/events"
+	"awo.so/awo/naming"
 	"awo.so/awo/runtime"
 	sdui_engine "awo.so/awo/sdui/engine"
 )
@@ -223,6 +224,21 @@ func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOpti
 		aw = audit.NoopAuditWriter{}
 	}
 	pipeline := runtime.NewPipeline(schema, aw)
+
+	// Wire naming-series allocation (K0-7). WithNamingService had no callers
+	// anywhere, so every entity declaring a NamingSeries field persisted an
+	// empty identifier — silently, since the allocation step was skipped
+	// whenever the service was nil.
+	//
+	// Only a real counter is attached. cache.NoopCounter always returns 0,
+	// so attaching it would hand every record the same number, which is worse
+	// than refusing: duplicate document identifiers are not recoverable by
+	// retrying. With no counter the pipeline refuses a create that needs an
+	// allocation and says why, and leaves every entity without a series
+	// field working normally.
+	if opts.Redis != nil {
+		pipeline = pipeline.WithNamingService(naming.NewNamingSeriesService(contribredis.New(opts.Redis)))
+	}
 
 	// Resolve the audit queryer once; used for all history routes.
 	aq := opts.AuditQueryer

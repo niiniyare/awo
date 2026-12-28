@@ -127,21 +127,29 @@ func (s *EntityService) WithLinkResolver(r driver.LinkLabelResolver) *EntityServ
 //     WorkflowTrigger, all inside the same transaction (ADR-025 §5, §10, §14
 //     — Phase 2 Step 6: no direct Temporal call is ever made from this path)
 func (s *EntityService) Create(ctx context.Context, data map[string]any, actor *def.Actor) (*def.EntityRecord, error) {
-	pctx := &runtime.CreateContext{
-		Ctx:        ctx,
-		EntityName: s.schema.QualifiedName,
-		Data:       data,
-		Actor:      actor,
-	}
-
-	record, err := s.pipeline.RunBeforeCreate(pctx)
-	if err != nil {
-		return nil, err
-	}
-
 	var created *def.EntityRecord
 	if err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
-		var txErr error
+		pctx := &runtime.CreateContext{
+			Ctx:        txCtx,
+			EntityName: s.schema.QualifiedName,
+			Data:       data,
+			Actor:      actor,
+		}
+
+		// Runs inside the transaction so that naming-series allocation —
+		// which happens in this stage — commits or rolls back with the row it
+		// numbers (K0-7). Allocated outside, a failed insert would burn the
+		// number and leave a gap in a sequence that auditors read as a
+		// deleted document.
+		//
+		// Before* hooks remain the legacy path in K0; they now run inside
+		// this transaction as a consequence, which is strictly safer and
+		// changes no hook's own contract.
+		record, txErr := s.pipeline.RunBeforeCreate(pctx)
+		if txErr != nil {
+			return txErr
+		}
+
 		created, txErr = s.repo.Create(txCtx, driver.CreateInput{
 			Data:         record.Data,
 			CustomFields: record.CustomFields,
@@ -474,6 +482,13 @@ func (s *EntityService) CreateBatch(ctx context.Context, rows []map[string]any, 
 			Data:       data,
 			Actor:      actor,
 		}
+		// Deliberately still outside the transaction, unlike Create:
+		// skipInvalid means "validate every row, drop the bad ones, insert
+		// the rest", which needs the whole set assessed before a transaction
+		// is worth opening. The consequence is that a naming-series number
+		// allocated here is burned if the later flush fails, leaving a gap.
+		// That is the same defect Create's move fixed, and it is left for the
+		// K1 executor, which allocates inside the transaction by design.
 		record, err := s.pipeline.RunBeforeCreate(pctx)
 		if err != nil {
 			if !skipInvalid {
@@ -566,16 +581,20 @@ func (s *EntityService) publishWorkflowIntents(ctx context.Context, event def.Ev
 			Actor:    actor,
 		}
 
+		// A builder failure fails the mutation (K0-7).
+		//
+		// This used to log and continue, so a record was committed while the
+		// workflow its own definition declares was never started — and
+		// nothing downstream could notice: no intent row to retry, no failed
+		// event to dead-letter, and a 201 to the caller. For a trigger that
+		// starts an approval or a posting run, that leaves a record stuck
+		// forever in a state something was supposed to move it out of. A
+		// declared trigger is part of what the entity promises, so failing to
+		// build its input is a failed mutation, not a skipped step.
 		input, err := t.InputBuilder(record, tc)
 		if err != nil {
-			slog.Error("workflow input builder failed — skipping this trigger; mutation still proceeds",
-				"entity", s.schema.QualifiedName,
-				"event", event,
-				"workflow", t.WorkflowFn,
-				"record_id", record.ID,
-				"err", err,
-			)
-			continue
+			return fmt.Errorf("entity service: workflow input builder failed (workflow=%s, entity=%s): %w",
+				t.WorkflowFn, s.schema.QualifiedName, err)
 		}
 
 		spec := def.ActionWorkflowSpec{
@@ -584,16 +603,12 @@ func (s *EntityService) publishWorkflowIntents(ctx context.Context, event def.Ev
 			WorkflowID: workflowIDFor(t, record),
 			Input:      input,
 		}
+		// Same reasoning as the builder above: an input that cannot be
+		// serialised is a workflow that cannot be started.
 		payload, err := json.Marshal(spec)
 		if err != nil {
-			slog.Error("workflow intent input not JSON-serialisable — skipping this trigger; mutation still proceeds",
-				"entity", s.schema.QualifiedName,
-				"event", event,
-				"workflow", t.WorkflowFn,
-				"record_id", record.ID,
-				"err", err,
-			)
-			continue
+			return fmt.Errorf("entity service: workflow intent input not JSON-serialisable "+
+				"(workflow=%s, entity=%s): %w", t.WorkflowFn, s.schema.QualifiedName, err)
 		}
 
 		var actorID uuid.UUID

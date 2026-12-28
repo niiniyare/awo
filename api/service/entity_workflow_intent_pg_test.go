@@ -349,6 +349,75 @@ func TestEntityService_PG_Create_WorkflowIntentPublishFailure_RollsBackMutationA
 	assert.Equal(t, 0, outboxCount, "the lifecycle event, having been published earlier in the SAME transaction, must roll back too — it was never committed")
 }
 
+// ── 5b. A failing InputBuilder fails the mutation (K0-7) ───────────────────
+//
+// The builder's error used to be logged and skipped — "workflow input builder
+// failed — skipping this trigger; mutation still proceeds" — so a record was
+// created and committed while the workflow it was supposed to start never
+// existed. Nothing downstream could detect the gap: there was no intent row
+// to retry, no failed event to dead-letter, and the API answered 201. For a
+// trigger that starts an approval or a posting run, that is a record stuck
+// forever in a state something was supposed to move it out of.
+
+func newFailingBuilderService(t *testing.T) (*service.EntityService, *pgxpool.Pool, uuid.UUID, context.Context) {
+	t.Helper()
+	pool := testdb.SetupTestDB(t)
+	testdb.InstallTenantLifecycle(t, pool)
+	testdb.ApplySQL(t, pool, pgEntityDDL(wfEntityName))
+	testdb.ApplySQL(t, pool, platformAuditLogTestDDL)
+	testdb.ApplySQL(t, pool, readOutboxMigrationSQL(t))
+
+	d := &def.SystemDefinition{
+		Name:   wfEntityName,
+		Module: "svc",
+		Label:  "PGWorkflowTrigger",
+		Fields: []def.FieldDef{{Name: "status", Type: def.FieldTypeData}},
+		WorkflowTriggers: []def.WorkflowTrigger{
+			{On: def.EventOnCreate, WorkflowFn: "test_workflow", TaskQueue: "test.queue",
+				InputBuilder: func(*def.EntityRecord, def.TriggerContext) (any, error) {
+					return nil, assert.AnError
+				}},
+		},
+	}
+	reg, err := registry.BuildFrom([]def.EntityDefinition{d})
+	require.NoError(t, err)
+	schema, err := compiler.Compile(reg)
+	require.NoError(t, err)
+	es := schema.ByName[wfEntityName]
+	require.NotNil(t, es)
+
+	if def.Lookup(wfEntityName) == nil {
+		def.Register(d)
+	}
+	audit.Register(audit.EntityAuditConfig{EntityName: wfEntityName, Category: audit.CategoryData})
+	pipeline := runtime.NewPipeline(schema, audit.NewPostgresWriter(contribpgx.NewPoolQuerier(pool)))
+	svc := service.NewEntityService(es, contribpgx.NewRepository(pool, es), pipeline).
+		WithPublisher(outbox.NewWriter(pool))
+
+	tenantID := testdb.CreateTenant(t, pool, "ACTIVE")
+	testdb.ActivateTenant(t, pool, tenantID)
+	ctx := tenant.WithContext(context.Background(), tenant.TenantContext{TenantID: tenantID})
+	return svc, pool, tenantID, ctx
+}
+
+func TestEntityService_PG_Create_WorkflowInputBuilderFailure_RollsBackTheMutation(t *testing.T) {
+	svc, pool, tenantID, ctx := newFailingBuilderService(t)
+	actor := &def.Actor{UserID: uuid.New(), TenantID: tenantID}
+
+	_, err := svc.Create(ctx, map[string]any{"status": "draft"}, actor)
+	require.Error(t, err, "a workflow InputBuilder failure must fail the Create, not be logged and skipped")
+
+	var entityCount, auditCount, outboxCount int
+	require.NoError(t, testdb.QueryRowSQL(t, pool, `SELECT COUNT(*) FROM `+wfEntityName).Scan(&entityCount))
+	require.NoError(t, testdb.QueryRowSQL(t, pool, `SELECT COUNT(*) FROM platform_audit_log`).Scan(&auditCount))
+	require.NoError(t, testdb.QueryRowSQL(t, pool, `SELECT COUNT(*) FROM events_outbox`).Scan(&outboxCount))
+	assert.Equal(t, 0, entityCount,
+		"a record whose declared workflow cannot be started must not be committed")
+	assert.Equal(t, 0, auditCount)
+	assert.Equal(t, 0, outboxCount,
+		"the lifecycle event published earlier in the same transaction must roll back with it")
+}
+
 // ── 6/7/8. CreateBatch ─────────────────────────────────────────────────────
 
 func TestEntityService_PG_CreateBatch_WorkflowIntents_PersistedInSameFlushTransaction(t *testing.T) {

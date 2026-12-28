@@ -46,6 +46,7 @@ import (
 
 	"awo.so/awo/events"
 	"awo.so/awo/internal/dberr"
+	"awo.so/awo/observability/metrics"
 	"awo.so/awo/runtime"
 	"awo.so/awo/runtime/tenant"
 	"awo.so/awo/tx"
@@ -508,12 +509,34 @@ func (r *Relay) restoreTenantContext(ctx context.Context, tenantID uuid.UUID) (c
 // a later Poll call will dispatch it again. Every Subscriber implementation
 // must be idempotent on its own terms (ADR-025 §4.G).
 func (r *Relay) deliver(ctx context.Context, e events.DomainEvent) error {
-	for _, h := range r.subscribers[e.Type] {
+	typed := r.subscribers[e.Type]
+	wildcard := r.subscribers[""]
+
+	// An event nobody subscribes to is delivered to nothing and then marked
+	// delivered, which is indistinguishable from having been handled. Today
+	// that is the normal case for lifecycle events — no consumer subscribes
+	// to them — so failing or dead-lettering here would dead-letter the
+	// entire lifecycle stream. It is logged and counted instead, so the
+	// condition is observable now and can be acted on in K2, where one
+	// event_delivery row per consumer makes "no consumer" a representable
+	// state rather than an invisible one (K0-7).
+	if len(typed) == 0 && len(wildcard) == 0 {
+		metrics.OutboxNoSubscriber.WithLabelValues(string(e.Type), e.EntityName).Inc()
+		slog.InfoContext(ctx, "outbox: event has no subscriber — marked delivered without being handled",
+			"event_id", e.ID,
+			"event_type", string(e.Type),
+			"entity_name", e.EntityName,
+			"tenant_id", e.TenantID,
+		)
+		return nil
+	}
+
+	for _, h := range typed {
 		if err := h.HandleEvent(ctx, e); err != nil {
 			return err
 		}
 	}
-	for _, h := range r.subscribers[""] {
+	for _, h := range wildcard {
 		if err := h.HandleEvent(ctx, e); err != nil {
 			return err
 		}

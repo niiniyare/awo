@@ -55,11 +55,19 @@ func (s *Service) IsEnabled(ctx context.Context, key string, tenantID, userID uu
 	return enabled, nil
 }
 
-// Invalidate clears all cached evaluations for the given flag key.
-// Called when a flag or override is changed.
+// Invalidate clears all cached evaluations for the given flag key, across
+// every tenant and user. Called when a flag or override changes.
+//
+// The prefix it deletes must be a genuine prefix of what [IsEnabled] writes,
+// which is the whole point and was the defect: this built
+// "eval:" + sha256(key)[:4] while the write built
+// "eval:" + sha256(key ‖ tenant ‖ user). One hash is not a prefix of the
+// other, so DeletePrefix matched nothing and every call returned nil having
+// cleared nothing — a flag change then took effect only when the TTL expired.
+// Both now derive from [invalidationPrefix], so they cannot drift apart
+// again without the shared helper changing.
 func (s *Service) Invalidate(ctx context.Context, key string) error {
-	prefix := flagCachePrefix + sha256prefix(key)
-	return s.cache.DeletePrefix(ctx, prefix)
+	return s.cache.DeletePrefix(ctx, invalidationPrefix(key))
 }
 
 func (s *Service) evaluate(ctx context.Context, key string, tenantID uuid.UUID) (bool, error) {
@@ -91,15 +99,23 @@ func (s *Service) evaluate(ctx context.Context, key string, tenantID uuid.UUID) 
 	return systemEnabled, nil
 }
 
-func evalCacheKey(flagKey string, tenantID, userID uuid.UUID) string {
-	h := sha256.New()
-	h.Write([]byte(flagKey))
-	h.Write([]byte(tenantID.String()))
-	h.Write([]byte(userID.String()))
-	return fmt.Sprintf("%s%x", flagCachePrefix, h.Sum(nil))
+// invalidationPrefix is the cache-key prefix shared by every evaluation of
+// one flag. [evalCacheKey] builds on it and [Service.Invalidate] deletes it,
+// so the two cannot disagree about what "all entries for this flag" means.
+//
+// The flag key is hashed rather than used literally because it is
+// caller-supplied and would otherwise put arbitrary text — including the
+// delimiter — into a cache key namespace shared with other subsystems.
+func invalidationPrefix(flagKey string) string {
+	h := sha256.Sum256([]byte(flagKey))
+	return fmt.Sprintf("%s%x:", flagCachePrefix, h)
 }
 
-func sha256prefix(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return fmt.Sprintf("%x", h[:4]) // 4-byte prefix for namespace grouping
+// evalCacheKey is the cache key for one flag's evaluation for one viewer.
+// It must start with invalidationPrefix(flagKey) — see Service.Invalidate.
+func evalCacheKey(flagKey string, tenantID, userID uuid.UUID) string {
+	h := sha256.New()
+	h.Write([]byte(tenantID.String()))
+	h.Write([]byte(userID.String()))
+	return fmt.Sprintf("%s%x", invalidationPrefix(flagKey), h.Sum(nil))
 }
