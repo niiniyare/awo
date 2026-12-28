@@ -3,14 +3,15 @@
 // Default output: one line per language with total lines.
 //
 // Flags:
-//    -f, --files       per-file line counts
-//    -d, --folders     group output by folder
-//    -b, --breakdown   show code / blank / comment split
-//    -v, --verbose     shorthand for -f -d -b
-//    --csv FILE        export CSV
-//    --json FILE       export JSON
-//    --exclude NAME    skip extra folder (repeatable)
-//    --min-lines N     hide files smaller than N lines
+//
+//	-f, --files       per-file line counts
+//	-d, --folders     group output by folder
+//	-b, --breakdown   show code / blank / comment split
+//	-v, --verbose     shorthand for -f -d -b
+//	--csv FILE        export CSV
+//	--json FILE       export JSON
+//	--exclude NAME    skip extra folder (repeatable)
+//	--min-lines N     hide files smaller than N lines
 package main
 
 import (
@@ -40,47 +41,47 @@ type LangDef struct {
 }
 
 var languages = map[string]LangDef{
-	".py":  {"Python", []string{"#"}, "", ""},
-	".pyw": {"Python", []string{"#"}, "", ""},
-	".pyi": {"Python", []string{"#"}, "", ""},
-	".js":  {"JavaScript", []string{"//"}, "/*", "*/"},
-	".mjs": {"JavaScript", []string{"//"}, "/*", "*/"},
-	".cjs": {"JavaScript", []string{"//"}, "/*", "*/"},
-	".jsx": {"JavaScript", []string{"//"}, "/*", "*/"},
-	".ts":  {"TypeScript", []string{"//"}, "/*", "*/"},
-	".tsx": {"TypeScript", []string{"//"}, "/*", "*/"},
-	".html": {"HTML", nil, "<!--", "-->"},
-	".htm":  {"HTML", nil, "<!--", "-->"},
-	".css":  {"CSS", nil, "/*", "*/"},
-	".scss": {"SCSS", []string{"//"}, "/*", "*/"},
-	".vue":  {"Vue", []string{"//"}, "/*", "*/"},
-	".c":    {"C", []string{"//"}, "/*", "*/"},
-	".h":    {"C Header", []string{"//"}, "/*", "*/"},
-	".cpp":  {"C++", []string{"//"}, "/*", "*/"},
-	".cc":   {"C++", []string{"//"}, "/*", "*/"},
-	".hpp":  {"C++ Header", []string{"//"}, "/*", "*/"},
-	".cs":   {"C#", []string{"//"}, "/*", "*/"},
-	".java": {"Java", []string{"//"}, "/*", "*/"},
-	".kt":   {"Kotlin", []string{"//"}, "/*", "*/"},
+	".py":    {"Python", []string{"#"}, "", ""},
+	".pyw":   {"Python", []string{"#"}, "", ""},
+	".pyi":   {"Python", []string{"#"}, "", ""},
+	".js":    {"JavaScript", []string{"//"}, "/*", "*/"},
+	".mjs":   {"JavaScript", []string{"//"}, "/*", "*/"},
+	".cjs":   {"JavaScript", []string{"//"}, "/*", "*/"},
+	".jsx":   {"JavaScript", []string{"//"}, "/*", "*/"},
+	".ts":    {"TypeScript", []string{"//"}, "/*", "*/"},
+	".tsx":   {"TypeScript", []string{"//"}, "/*", "*/"},
+	".html":  {"HTML", nil, "<!--", "-->"},
+	".htm":   {"HTML", nil, "<!--", "-->"},
+	".css":   {"CSS", nil, "/*", "*/"},
+	".scss":  {"SCSS", []string{"//"}, "/*", "*/"},
+	".vue":   {"Vue", []string{"//"}, "/*", "*/"},
+	".c":     {"C", []string{"//"}, "/*", "*/"},
+	".h":     {"C Header", []string{"//"}, "/*", "*/"},
+	".cpp":   {"C++", []string{"//"}, "/*", "*/"},
+	".cc":    {"C++", []string{"//"}, "/*", "*/"},
+	".hpp":   {"C++ Header", []string{"//"}, "/*", "*/"},
+	".cs":    {"C#", []string{"//"}, "/*", "*/"},
+	".java":  {"Java", []string{"//"}, "/*", "*/"},
+	".kt":    {"Kotlin", []string{"//"}, "/*", "*/"},
 	".swift": {"Swift", []string{"//"}, "/*", "*/"},
-	".go":   {"Go", []string{"//"}, "/*", "*/"},
-	".rs":   {"Rust", []string{"//"}, "/*", "*/"},
-	".rb":   {"Ruby", []string{"#"}, "", ""},
-	".php":  {"PHP", []string{"//", "#"}, "/*", "*/"},
-	".lua":  {"Lua", []string{"--"}, "--[[", "]]"},
-	".r":    {"R", []string{"#"}, "", ""},
-	".sh":   {"Shell", []string{"#"}, "", ""},
-	".bash": {"Shell", []string{"#"}, "", ""},
-	".zsh":  {"Shell", []string{"#"}, "", ""},
-	".dart": {"Dart", []string{"//"}, "/*", "*/"},
-	".json": {"JSON", nil, "", ""},
-	".yaml": {"YAML", []string{"#"}, "", ""},
-	".yml":  {"YAML", []string{"#"}, "", ""},
-	".toml": {"TOML", []string{"#"}, "", ""},
-	".xml":  {"XML", nil, "<!--", "-->"},
-	".sql":  {"SQL", []string{"--"}, "/*", "*/"},
-	".md":   {"Markdown", nil, "", ""},
-	".m":    {"Objective-C", []string{"//"}, "/*", "*/"},
+	".go":    {"Go", []string{"//"}, "/*", "*/"},
+	".rs":    {"Rust", []string{"//"}, "/*", "*/"},
+	".rb":    {"Ruby", []string{"#"}, "", ""},
+	".php":   {"PHP", []string{"//", "#"}, "/*", "*/"},
+	".lua":   {"Lua", []string{"--"}, "--[[", "]]"},
+	".r":     {"R", []string{"#"}, "", ""},
+	".sh":    {"Shell", []string{"#"}, "", ""},
+	".bash":  {"Shell", []string{"#"}, "", ""},
+	".zsh":   {"Shell", []string{"#"}, "", ""},
+	".dart":  {"Dart", []string{"//"}, "/*", "*/"},
+	".json":  {"JSON", nil, "", ""},
+	".yaml":  {"YAML", []string{"#"}, "", ""},
+	".yml":   {"YAML", []string{"#"}, "", ""},
+	".toml":  {"TOML", []string{"#"}, "", ""},
+	".xml":   {"XML", nil, "<!--", "-->"},
+	".sql":   {"SQL", []string{"--"}, "/*", "*/"},
+	".md":    {"Markdown", nil, "", ""},
+	".m":     {"Objective-C", []string{"//"}, "/*", "*/"},
 }
 
 var defaultExclude = map[string]bool{
@@ -249,11 +250,11 @@ func color(code, s string) string {
 	return "\033[" + code + "m" + s + "\033[0m"
 }
 
-func bold(s string) string    { return color("1", s) }
-func dim(s string) string     { return color("2", s) }
-func cyan(s string) string    { return color("36", s) }
-func green(s string) string   { return color("32", s) }
-func yellow(s string) string  { return color("33", s) }
+func bold(s string) string   { return color("1", s) }
+func dim(s string) string    { return color("2", s) }
+func cyan(s string) string   { return color("36", s) }
+func green(s string) string  { return color("32", s) }
+func yellow(s string) string { return color("33", s) }
 
 func truncLeft(s string, w int) string {
 	if len(s) <= w {
@@ -666,13 +667,13 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func main() {
 	var (
-		files       = flag.Bool("f", false, "show per-file line counts")
-		folders     = flag.Bool("d", false, "group output by folder")
-		breakdown   = flag.Bool("b", false, "show code/blank/comment split")
-		verbose     = flag.Bool("v", false, "shorthand for -f -d -b")
-		csvOut      = flag.String("csv", "", "export CSV to file")
-		jsonOut     = flag.String("json", "", "export JSON to file")
-		minLines    = flag.Int("min-lines", 1, "hide files smaller than N lines")
+		files     = flag.Bool("f", false, "show per-file line counts")
+		folders   = flag.Bool("d", false, "group output by folder")
+		breakdown = flag.Bool("b", false, "show code/blank/comment split")
+		verbose   = flag.Bool("v", false, "shorthand for -f -d -b")
+		csvOut    = flag.String("csv", "", "export CSV to file")
+		jsonOut   = flag.String("json", "", "export JSON to file")
+		minLines  = flag.Int("min-lines", 1, "hide files smaller than N lines")
 	)
 	var excludes multiFlag
 	flag.Var(&excludes, "exclude", "extra folder to skip (repeatable)")
