@@ -74,6 +74,17 @@ type CreateContext struct {
 
 	// Actor is the authenticated principal.
 	Actor *def.Actor
+
+	// DeferNamingSeries skips naming-series allocation in this run, leaving
+	// it to a later [Pipeline.AllocateNamingSeries] call.
+	//
+	// It exists for CreateBatch, which must validate every row before
+	// deciding what to insert (skipInvalid) and so cannot do its validation
+	// pass inside the insert transaction. Without the deferral, a row that
+	// validation then rejects has already taken a number, and dropping fifty
+	// invalid rows burns fifty identifiers. Single-record Create does not set
+	// it: its whole pre-persist stage already runs inside the transaction.
+	DeferNamingSeries bool
 }
 
 // UpdateContext carries all inputs for an Update pipeline run.
@@ -149,11 +160,12 @@ func (p *Pipeline) RunBeforeCreate(pctx *CreateContext) (*def.EntityRecord, erro
 	p.applyDefaults(record, es)
 
 	// Stage 1b: allocate naming-series values for unset NamingSeries fields.
-	// Called unconditionally — applyNamingSeries decides whether this entity
-	// needs an allocation at all, and refuses rather than skips when it needs
-	// one it cannot make.
-	if err := p.applyNamingSeries(pctx.Ctx, record, es); err != nil {
-		return nil, err
+	// applyNamingSeries decides whether this entity needs an allocation at
+	// all, and refuses rather than skips when it needs one it cannot make.
+	if !pctx.DeferNamingSeries {
+		if err := p.applyNamingSeries(pctx.Ctx, record, es); err != nil {
+			return nil, err
+		}
 	}
 
 	hooks := es.Hooks
@@ -617,6 +629,27 @@ func namingSeriesUnavailable(es *compiler.EntitySchema, record *def.EntityRecord
 		return fmt.Errorf("naming_series %q: cannot allocate (%s)", f.Name, reason)
 	}
 	return nil
+}
+
+// AllocateNamingSeries allocates naming-series values for record, for a
+// caller that deferred them with [CreateContext.DeferNamingSeries].
+//
+// Call it inside the insert transaction, immediately before the write, so a
+// row that never reaches the database has not taken an identifier.
+//
+// Note what this does and does not guarantee. The allocation CALL moves
+// inside the transaction, so a number is taken only for a row the caller is
+// actually about to insert. The counter itself is a cache.Counter — Redis in
+// production — whose increment does not participate in the PostgreSQL
+// transaction and therefore does not roll back if the insert then fails.
+// Gap-free numbering requires a database-backed counter, which is a K1
+// change; until then numbering is monotonic and unique but may skip.
+func (p *Pipeline) AllocateNamingSeries(ctx context.Context, record *def.EntityRecord) error {
+	es, err := p.lookupSchema(record.EntityName)
+	if err != nil {
+		return err
+	}
+	return p.applyNamingSeries(ctx, record, es)
 }
 
 func (p *Pipeline) applyNamingSeries(ctx context.Context, record *def.EntityRecord, es *compiler.EntitySchema) error {

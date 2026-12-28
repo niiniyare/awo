@@ -481,14 +481,16 @@ func (s *EntityService) CreateBatch(ctx context.Context, rows []map[string]any, 
 			EntityName: s.schema.QualifiedName,
 			Data:       data,
 			Actor:      actor,
+			// Validation runs outside the transaction because skipInvalid
+			// means "validate every row, drop the bad ones, insert the rest",
+			// which needs the whole set assessed before a transaction is
+			// worth opening. Allocation does not have to follow it there:
+			// deferring means a row this pass rejects has taken no
+			// identifier, so dropping fifty invalid rows no longer burns
+			// fifty numbers. The surviving rows are numbered inside the flush
+			// below.
+			DeferNamingSeries: true,
 		}
-		// Deliberately still outside the transaction, unlike Create:
-		// skipInvalid means "validate every row, drop the bad ones, insert
-		// the rest", which needs the whole set assessed before a transaction
-		// is worth opening. The consequence is that a naming-series number
-		// allocated here is burned if the later flush fails, leaving a gap.
-		// That is the same defect Create's move fixed, and it is left for the
-		// K1 executor, which allocates inside the transaction by design.
 		record, err := s.pipeline.RunBeforeCreate(pctx)
 		if err != nil {
 			if !skipInvalid {
@@ -506,6 +508,18 @@ func (s *EntityService) CreateBatch(ctx context.Context, rows []map[string]any, 
 
 	var created []*def.EntityRecord
 	if err := s.repo.WithTx(ctx, func(txCtx context.Context) error {
+		// Number the surviving rows inside the transaction, now that the set
+		// is final. See Pipeline.AllocateNamingSeries for what this does and
+		// does not guarantee: the counter is a cache.Counter whose increment
+		// does not roll back with the transaction, so numbering is unique and
+		// monotonic but may skip if the flush fails. Gap-free numbering needs
+		// a database-backed counter (K1).
+		for i, rec := range assembled {
+			if err := s.pipeline.AllocateNamingSeries(txCtx, rec); err != nil {
+				return fmt.Errorf("row %d: %w", i+1, err)
+			}
+		}
+
 		inputs := make([]driver.CreateInput, len(assembled))
 		for i, rec := range assembled {
 			inputs[i] = driver.CreateInput{

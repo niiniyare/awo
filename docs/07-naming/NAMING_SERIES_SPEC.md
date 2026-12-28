@@ -126,6 +126,68 @@ func (s *NamingSeriesService) Allocate(ctx context.Context, input AllocateInput)
 
 **Failure semantics:** If Redis is unavailable during `Allocate`, the hook returns an error, causing the entire entity transaction to roll back. The entity record is not created. This is the correct behavior — an entity record without a series number violates the naming invariant.
 
+### 5.1 Naming-series identifiers are not fiscal document numbers
+
+Added during K0 closure, because the two were being conflated and the
+difference decides whether gaps are a defect or not.
+
+**Naming-series identifier (what this spec describes).** A human-readable
+handle for a record — `EXP-0042`, `SO-2026-0117`. Its only hard requirements
+are uniqueness within its counter scope and monotonicity. **Gaps are
+expected and acceptable**, exactly as §5 and `NAMING_SERIES_EXAMPLES.md` §
+"Gaps in Sequences" already state, and that decision stands: a gap costs
+nothing, a duplicate corrupts the record set. Redis `INCR` is the right
+mechanism for this and does not need replacing.
+
+**Official fiscal or statutory document number.** A number a tax authority or
+statute requires to be issued in an unbroken sequence per legal entity and
+period — the VAT-style sequential invoice number many jurisdictions mandate,
+and in this project's first application the KRA eTIMS invoice number. Here a
+gap is not cosmetic: it is the shape of a deleted or suppressed invoice, and
+an auditor is entitled to ask what was in it. This kind of number has
+different requirements and must not be served by the Redis counter.
+
+The two are **different capabilities on the same entity**. An invoice can
+legitimately carry both: an internal handle allocated at draft creation, and a
+fiscal number allocated at submit. Nothing in the framework provides the
+second today.
+
+### 5.2 Lifecycle of a fiscal number (specification, not yet implemented)
+
+Recorded before implementation so the legal and audit consequences are
+settled first, rather than discovered after rows exist.
+
+| Point | Behaviour | Why |
+|---|---|---|
+| Draft creation | **No fiscal number.** The internal naming-series identifier may be allocated here. | A draft is not a document; numbering it would consume a legal sequence position for something that may never exist. |
+| Submit / post | Allocate, inside the same transaction as the state change. | The number must be assigned exactly when the document becomes legally issued, and must commit or roll back with it. |
+| Rollback of submit | No number consumed. | Requires a counter that participates in the PostgreSQL transaction — Redis `INCR` cannot, which is the whole reason this needs a different mechanism. |
+| Cancellation / void | **Number is retained, never reused, never deleted.** The document is marked cancelled and remains in the sequence. | A cancelled invoice is part of the audit trail. Reusing or removing its number produces either a duplicate or a gap, both of which an auditor reads as concealment. |
+| Amendment | New document, new number, referencing the original — never an edit in place. | Documents are immutable once issued (see the Transaction and Document profiles). |
+| Period or entity rollover | New counter scope, restarting as the jurisdiction requires. | Sequences are per legal entity and period, not global. |
+
+**Implementation consequence.** A gap-free fiscal number requires a
+PostgreSQL-backed counter row incremented inside the mutation transaction —
+proposed as K1-1. Its scope is deliberately narrow:
+
+- It is an **additional, opt-in capability for entities that legally need
+  it**, not a replacement for the Redis naming-series counter.
+- It must not be applied to ordinary naming series, where it would trade a
+  harmless gap for lock contention on a single row under concurrent
+  allocation.
+- It serialises allocation within a counter scope. That is acceptable for
+  invoice issuance rates and unacceptable as a general-purpose identifier
+  mechanism, which is the second reason the two stay separate.
+
+**Known code/design divergence.** §5 above says allocation happens in an
+`AfterCreateHook`. The implementation allocates in the pre-persist stage
+(`runtime.Pipeline.RunBeforeCreate`, stage 1b), now inside the create
+transaction, with `CreateBatch` deferring to `Pipeline.AllocateNamingSeries`
+within its flush. The failure semantics §5 describes — allocator unavailable
+means the mutation fails rather than persisting an unnumbered record — are
+implemented as specified. The stage name in §5 is stale; the guarantees are
+not.
+
 ---
 
 ## 6. Tenant Override

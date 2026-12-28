@@ -836,9 +836,46 @@ func emitCapabilityGrants(es *EntitySchema) []auth.CapabilityGrant {
 	for _, perm := range perms.Delete {
 		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: "delete"})
 	}
-	for actionName, perms := range perms.Actions {
-		for _, perm := range perms {
+	for actionName, actionPerms := range perms.Actions {
+		for _, perm := range actionPerms {
 			grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: actionName})
+		}
+	}
+
+	// ActionDef.Permission is the authoritative declaration for a custom
+	// action; PermissionSet.Actions is the older, map-shaped way of saying
+	// the same thing and both are honoured.
+	//
+	// Only the map used to be read. An entity declaring Permission on the
+	// ActionDef and nothing in the map produced no grant, while the router
+	// still mounted the route behind a permission check — so the action was
+	// unreachable for every caller, including one holding exactly the
+	// permission declared. Fail-closed, but a declared permission silently
+	// ignored. PermissionSet.Actions' own doc comment already described
+	// ActionDef.Permission as the thing being checked.
+	//
+	// An empty Permission inherits the entity's Write permissions, matching
+	// ActionDef.Permission's documented default and the "write" fallback in
+	// the route descriptor.
+	seen := make(map[string]struct{}, len(grants))
+	for _, g := range grants {
+		seen[g.Permission+"\x00"+g.Action] = struct{}{}
+	}
+	addGrant := func(perm, actionName string) {
+		key := perm + "\x00" + actionName
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: actionName})
+	}
+	for _, action := range es.Actions {
+		if action.Permission != "" {
+			addGrant(action.Permission, action.Name)
+			continue
+		}
+		for _, perm := range perms.Write {
+			addGrant(perm, action.Name)
 		}
 	}
 

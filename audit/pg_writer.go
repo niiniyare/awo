@@ -78,12 +78,32 @@ func NewPostgresWriter(fallback tx.Querier) *PostgresWriter {
 	return &PostgresWriter{fallback: fallback}
 }
 
-// Write persists record to platform_audit_log. Sensitive fields must already
-// be stripped by the caller before invoking Write (the writer does not
+// Write persists record to platform_audit_log.
+//
+// It does not redact: [Apply] does, for every writer, so that whether a
+// credential reaches the append-only audit table does not depend on which
+// AuditWriter a deployment wired. Call Write directly only with a record that
+// is already redacted — [Redact] is exported for that case.
+//
+// Historical note: this comment used to say sensitive fields "must already be
+// stripped by the caller", while the caller stripped nothing and only
+// TransactionalWriter redacted. See Redact. The writer still does not
 // redact). The write participates in the active transaction when one is
 // present in ctx; otherwise it executes via the fallback pool connection
 // (auto-commit semantics).
 func (w *PostgresWriter) Write(ctx context.Context, record AuditRecord) error {
+	// Redact here, at the boundary, not only in Apply.
+	//
+	// AuditWriter is an exported interface and NewPostgresWriter is an
+	// exported constructor, so anything holding a writer can call Write
+	// directly and never reach Apply. platform_audit_log is append-only
+	// (ADR-018): a credential written here cannot be withdrawn, so the
+	// invariant has to hold at the statement that performs the INSERT rather
+	// than at the call path the framework happens to use. Redact is
+	// idempotent — an already-redacted value redacts to itself — so the
+	// overlap with Apply costs nothing.
+	record = Redact(record)
+
 	if record.ID == uuid.Nil {
 		record.ID = uuid.New()
 	}

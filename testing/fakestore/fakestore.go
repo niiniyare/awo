@@ -21,6 +21,7 @@ import (
 	"awo.so/awo/def"
 	"awo.so/awo/driver"
 	"awo.so/awo/filter"
+	"awo.so/awo/runtime"
 	"awo.so/awo/runtime/tenant"
 )
 
@@ -212,6 +213,11 @@ func (s *Store) Create(ctx context.Context, input driver.CreateInput) (*def.Enti
 		CustomFields: copyMap(input.CustomFields),
 		CreatedAt:    now,
 		UpdatedAt:    now,
+		// Matches the column default in migration/rowversion: a new row is
+		// at version 1, never 0. Zero means "not loaded" everywhere else, so
+		// handing it out here would let a caller echo back a version no
+		// persisted row can hold.
+		RowVersion: 1,
 	}
 
 	s.mu.Lock()
@@ -230,6 +236,9 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, input driver.UpdateInp
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if err := checkRowVersion(r, input.ExpectedRowVersion); err != nil {
+		return nil, err
+	}
 
 	cp := copyRecord(r)
 	for k, v := range input.Data {
@@ -239,17 +248,48 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, input driver.UpdateInp
 		cp.CustomFields[k] = v
 	}
 	cp.UpdatedAt = time.Now().UTC()
+	// Incremented on every successful update, whether or not this caller
+	// asked for a check — exactly as contrib/pgx does — so a concurrent
+	// holder of the previous version goes stale.
+	cp.RowVersion = r.RowVersion + 1
 
 	s.records[id] = cp
 	return copyRecord(cp), nil
 }
 
+// checkRowVersion enforces the same optimistic-concurrency contract as
+// contrib/pgx.Repository: nil skips the check, a mismatch is a
+// *runtime.ConflictError carrying both versions.
+//
+// The fake store exists so that tests which do not need PostgreSQL still
+// exercise real behaviour. Accepting a stale version here — which it did,
+// ignoring the parameter entirely — would make every such test pass against
+// a store that cannot lose an update, while production can.
+func checkRowVersion(current *def.EntityRecord, expected *int64) error {
+	if expected == nil {
+		return nil
+	}
+	if current.RowVersion == *expected {
+		return nil
+	}
+	return &runtime.ConflictError{
+		EntityName: current.EntityName,
+		ID:         current.ID.String(),
+		Expected:   *expected,
+		Actual:     current.RowVersion,
+	}
+}
+
 // Delete removes a record.
-func (s *Store) Delete(ctx context.Context, id uuid.UUID, _ *int64) error {
+func (s *Store) Delete(ctx context.Context, id uuid.UUID, expectedRowVersion *int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.records[id]; !ok {
+	r, ok := s.records[id]
+	if !ok {
 		return ErrNotFound
+	}
+	if err := checkRowVersion(r, expectedRowVersion); err != nil {
+		return err
 	}
 	delete(s.records, id)
 	return nil
@@ -281,6 +321,10 @@ func (s *Store) BulkUpdate(ctx context.Context, f *filter.Filter, patch driver.P
 				s.records[id].Data[k] = v
 			}
 			s.records[id].UpdatedAt = now
+			// Increments without checking, as contrib/pgx's BulkUpdate does:
+			// a filter-driven sweep has read no particular row, but it must
+			// still invalidate any concurrent holder's expectation.
+			s.records[id].RowVersion++
 			count++
 		}
 	}
