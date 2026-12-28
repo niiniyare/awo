@@ -61,7 +61,10 @@ func idemDef() *def.SystemDefinition {
 
 func setupIdemHarness(t *testing.T) *identityHarness {
 	t.Helper()
-	h := setupIdentityHarnessFor(t, idemDef(), idemEntityDDL, idemEntity)
+	// withAudit wires the real TransactionalWriter. Without it the harness
+	// uses NoopAuditWriter, and "the replay wrote no second audit record"
+	// would hold because no audit record is ever written — a vacuous pass.
+	h := setupIdentityHarnessFor(t, idemDef(), idemEntityDDL, idemEntity, withAudit())
 	// The real production migration for the claim table.
 	testdb.ApplySQL(t, h.pool, readIdemMigrationSQL(t))
 	testdb.ActivateTenant(t, h.pool, h.tenantA)

@@ -39,6 +39,7 @@ import (
 var Definition = def.SystemDefinition{
 	Name:        "expense",
 	Module:      "business",
+	Profile:     def.ProfileDocument,
 	Label:       "Expense",
 	LabelPlural: "Expenses",
 	Description: "An employee-submitted business expense, tracked from draft through approval.",
@@ -57,6 +58,10 @@ var Definition = def.SystemDefinition{
 			Type:     def.FieldTypeCurrency,
 			Label:    "Amount",
 			Required: true,
+			// The principal monetary value. Declared so an approval granted
+			// against one amount does not survive a change to it once
+			// approval exists (K1-5).
+			Role: def.RoleAmount,
 		},
 		{
 			// category is a fixed, small set for the showcase. A real module
@@ -80,6 +85,10 @@ var Definition = def.SystemDefinition{
 			Type:    def.FieldTypeSelect,
 			Label:   "Status",
 			Options: []string{"draft", "submitted", "approved", "rejected"},
+			// The lifecycle state. Generic update can no longer write it:
+			// a PATCH setting status is refused, and the moves below are
+			// the only way it changes (K1-3).
+			Role:    def.RoleState,
 			MaxLen:  20,
 			Default: func() any { return "draft" },
 			// Required and DefaultSQL together describe what the applied
@@ -126,6 +135,52 @@ var Definition = def.SystemDefinition{
 		},
 	},
 
+	// Actions declare the lifecycle. Each names the states it applies in and
+	// the state it moves to, so the executor refuses a submit on an
+	// already-submitted expense without this module checking anything, and
+	// the compiler rejects a transition naming a status the field cannot
+	// hold.
+	//
+	// StatusTransitionGuard stays as the legacy path for a direct service
+	// call that does not go through the executor. It encodes the same
+	// machine; the declarations below are what the executor enforces.
+	Actions: []def.ActionDef{
+		{
+			Name:       "submit",
+			Label:      "Submit",
+			Kind:       def.ActionKindTransition,
+			From:       []string{"draft"},
+			To:         "submitted",
+			Permission: "business.expense.update",
+		},
+		{
+			Name:       "approve",
+			Label:      "Approve",
+			Kind:       def.ActionKindTransition,
+			From:       []string{"submitted"},
+			To:         "approved",
+			Permission: "business.expense.approve",
+		},
+		{
+			Name:       "reject",
+			Label:      "Reject",
+			Kind:       def.ActionKindTransition,
+			From:       []string{"submitted"},
+			To:         "rejected",
+			Permission: "business.expense.approve",
+		},
+		{
+			// Back to draft so a rejected expense can be corrected and
+			// resubmitted, matching the machine the guard already encoded.
+			Name:       "revise",
+			Label:      "Revise",
+			Kind:       def.ActionKindTransition,
+			From:       []string{"rejected"},
+			To:         "draft",
+			Permission: "business.expense.update",
+		},
+	},
+
 	Hooks: def.HookSet{
 		BeforeUpdate: []def.BeforeUpdateHook{&StatusTransitionGuard{}},
 	},
@@ -140,6 +195,12 @@ var Definition = def.SystemDefinition{
 		Read:   []string{"business.expense.read"},
 		Write:  []string{"business.expense.update"},
 		Delete: []string{"business.expense.delete"},
+		Actions: map[string][]string{
+			"submit":  {"business.expense.update"},
+			"approve": {"business.expense.approve"},
+			"reject":  {"business.expense.approve"},
+			"revise":  {"business.expense.update"},
+		},
 	},
 }
 

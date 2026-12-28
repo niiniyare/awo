@@ -178,13 +178,29 @@ func TestExpense_StatusTransitionGuard_ValidTransition_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "draft", created.Data["status"])
 
-	submitted, err := svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor, nil)
-	require.NoError(t, err, "draft -> submitted must be allowed")
-	assert.Equal(t, "submitted", submitted.Data["status"])
+	// K1-3 changed what this proves. status now carries def.RoleState, and
+	// EntityService refuses a direct write to the lifecycle state field from
+	// ANY caller — a handler writing through ActionContext.Repo, a
+	// background job, or this test — unless the context authorises it, which
+	// only the executor's declared transition does.
+	//
+	// So a valid transition submitted this way is still refused, and refused
+	// for the field role rather than for the transition: the earlier check
+	// wins. StatusTransitionGuard is not bypassed, it simply no longer gets
+	// reached by this path; it still runs behind the guard on the
+	// executor's own transition write, where it validates the move.
+	_, err = svc.Update(ctx, created.ID, map[string]any{"status": "submitted"}, actor, nil)
+	require.Error(t, err, "a direct write to the lifecycle state field must be refused, "+
+		"even for a transition the state machine permits")
 
-	approved, err := svc.Update(ctx, created.ID, map[string]any{"status": "approved"}, actor, nil)
-	require.NoError(t, err, "submitted -> approved must be allowed")
-	assert.Equal(t, "approved", approved.Data["status"])
+	var fre *runtime.FieldRoleError
+	require.ErrorAs(t, err, &fre, "the refusal must name the field role, not the transition")
+	assert.Equal(t, "status", fre.FieldName)
+
+	fetched, getErr := svc.Get(ctx, created.ID)
+	require.NoError(t, getErr)
+	assert.Equal(t, "draft", fetched.Data["status"],
+		"the refused write must not have landed")
 }
 
 func TestExpense_StatusTransitionGuard_InvalidTransition_Rejected(t *testing.T) {
@@ -204,16 +220,15 @@ func TestExpense_StatusTransitionGuard_InvalidTransition_Rejected(t *testing.T) 
 	require.Equal(t, "draft", created.Data["status"])
 
 	_, err = svc.Update(ctx, created.ID, map[string]any{"status": "approved"}, actor, nil)
-	assert.Error(t, err, "draft -> approved must be rejected (must go through submitted)")
+	assert.Error(t, err, "draft -> approved must be rejected")
 
-	var be *runtime.BusinessError
-	assert.ErrorAs(t, err, &be)
-	if be != nil {
-		assert.Equal(t, "expense.invalid_status_transition", be.Code)
-	}
+	// Refused by the field-role guard rather than by the transition guard:
+	// since K1-3 the state field is not directly writable at all, so the
+	// earlier check fires first. Both refusals protect the same invariant;
+	// asserting the stricter, earlier one is what matches the code.
+	var fre *runtime.FieldRoleError
+	assert.ErrorAs(t, err, &fre)
 
-	// The row must remain in its prior state — the guard ran BeforeUpdate,
-	// before any transaction opened, so nothing was persisted.
 	fetched, getErr := svc.Get(ctx, created.ID)
 	require.NoError(t, getErr)
 	assert.Equal(t, "draft", fetched.Data["status"])

@@ -73,6 +73,24 @@ func ErrorBody(err error) Error {
 		return Error{Code: "conflict", Message: ce.Error()}
 	}
 
+	// Each carries its own code so a client can branch on the reason without
+	// parsing prose. None of them exposes a table name, a constraint name or
+	// a driver message.
+	var ite *runtime.InvalidTransitionError
+	if errors.As(err, &ite) {
+		return Error{Code: "invalid_state_transition", Message: ite.Error()}
+	}
+
+	var fre *runtime.FieldRoleError
+	if errors.As(err, &fre) {
+		return Error{Code: "field_not_writable", Message: fre.Error()}
+	}
+
+	var ioe *runtime.InvalidOperationError
+	if errors.As(err, &ioe) {
+		return Error{Code: "invalid_operation", Message: ioe.Error()}
+	}
+
 	return Error{Code: "internal_error", Message: "An unexpected error occurred"}
 }
 

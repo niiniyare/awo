@@ -37,6 +37,8 @@ func resolveProfileAndRoles(es *EntitySchema) Diagnostics {
 		return append(ds, validateFieldRoles(es, "")...)
 	}
 	ds = append(ds, validateFieldRoles(es, profile)...)
+	// After roles: the transition check needs to know which field is state.
+	ds = append(ds, validateLifecycleActions(es)...)
 
 	if profile == "" {
 		ds = append(ds, Diagnostic{
@@ -115,6 +117,92 @@ func validateFieldRoles(es *EntitySchema, profile def.Profile) Diagnostics {
 
 	es.FieldRoles = roles
 	return ds
+}
+
+// validateLifecycleActions checks every action's declared transition against
+// the entity's own state field.
+//
+// A transition naming a state the entity can never hold is a bug that would
+// otherwise surface as "this action never applies" at runtime, which reads
+// as a permission or data problem rather than a typo. Checking it here means
+// a bad declaration fails the build, with the valid options named.
+func validateLifecycleActions(es *EntitySchema) Diagnostics {
+	var ds Diagnostics
+	entity := es.QualifiedName
+
+	stateField, hasState := es.FieldRoles[def.RoleState]
+	var allowed map[string]bool
+	if hasState {
+		if f, ok := es.FieldsByName[stateField]; ok {
+			allowed = make(map[string]bool, len(f.Options))
+			for _, o := range f.Options {
+				allowed[o] = true
+			}
+		}
+	}
+
+	for _, a := range es.Actions {
+		if !a.Kind.IsValid() {
+			ds = append(ds, Diagnostic{
+				Severity:   SeverityError,
+				EntityName: entity,
+				Message:    fmt.Sprintf("action %q: unknown kind %q", a.Name, string(a.Kind)),
+			})
+			continue
+		}
+		declaresMove := a.Kind == def.ActionKindTransition || a.To != "" || len(a.From) > 0
+		if !declaresMove {
+			continue
+		}
+		if !hasState {
+			ds = append(ds, Diagnostic{
+				Severity:   SeverityError,
+				EntityName: entity,
+				Message: fmt.Sprintf("action %q declares a lifecycle transition, but this entity "+
+					"has no field with role %q — the executor would have nothing to move",
+					a.Name, def.RoleState),
+			})
+			continue
+		}
+		if a.Kind == def.ActionKindTransition && a.To == "" {
+			ds = append(ds, Diagnostic{
+				Severity:   SeverityError,
+				EntityName: entity,
+				Message: fmt.Sprintf("action %q is a transition but declares no To state: a "+
+					"transition that moves nowhere is a custom action", a.Name),
+			})
+			continue
+		}
+		for _, from := range a.From {
+			if !allowed[from] {
+				ds = append(ds, Diagnostic{
+					Severity:   SeverityError,
+					EntityName: entity,
+					FieldName:  stateField,
+					Message: fmt.Sprintf("action %q declares From state %q, which %q never holds; "+
+						"declared options are %s", a.Name, from, stateField, joinOptions(es, stateField)),
+				})
+			}
+		}
+		if a.To != "" && !allowed[a.To] {
+			ds = append(ds, Diagnostic{
+				Severity:   SeverityError,
+				EntityName: entity,
+				FieldName:  stateField,
+				Message: fmt.Sprintf("action %q declares To state %q, which %q never holds; "+
+					"declared options are %s", a.Name, a.To, stateField, joinOptions(es, stateField)),
+			})
+		}
+	}
+	return ds
+}
+
+func joinOptions(es *EntitySchema, field string) string {
+	f, ok := es.FieldsByName[field]
+	if !ok {
+		return "(none)"
+	}
+	return strings.Join(f.Options, ", ")
 }
 
 func joinProfiles() string {

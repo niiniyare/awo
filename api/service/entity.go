@@ -187,6 +187,61 @@ func (s *EntityService) Create(ctx context.Context, data map[string]any, actor *
 //  3. repo.WithTx: UPDATE + RunAuditRecord + RunAfterUpdate + durable outbox
 //     lifecycle event + durable workflow intent(s) for any matching
 //     WorkflowTrigger, all inside the same transaction (ADR-025 §5, §10, §14)
+//
+// stateWriteKey marks a context in which writing the lifecycle state field is
+// authorised.
+//
+// # Why the check lives here and not only in the executor
+//
+// Executor.checkFieldRoles refuses a state write from a caller's payload, but
+// it only sees commands that reach the executor. A custom action handler
+// writing through ActionContext.Repo calls EntityService.Update directly, and
+// def.ActionEntityRepo cannot be widened to carry the check because it sits
+// behind the frozen def.ActionRuntime. So a handler could set the state field
+// and skip every From check the declaration exists to enforce.
+//
+// Enforcing it in Update closes that path and every other direct caller —
+// background jobs, internal services — rather than only the HTTP one. The
+// executor marks the context when it performs a declared transition, which is
+// the single legitimate state write.
+type stateWriteKey struct{}
+
+// withAuthorizedStateWrite returns a context in which Update may write the
+// lifecycle state field. Unexported on purpose: only this package's executor
+// can mint it, so authorisation cannot be forged from outside.
+func withAuthorizedStateWrite(ctx context.Context) context.Context {
+	return context.WithValue(ctx, stateWriteKey{}, true)
+}
+
+func stateWriteAuthorized(ctx context.Context) bool {
+	v, _ := ctx.Value(stateWriteKey{}).(bool)
+	return v
+}
+
+// guardStateField refuses a patch that writes the lifecycle state field
+// unless this context authorises it.
+func (s *EntityService) guardStateField(ctx context.Context, data map[string]any) error {
+	if len(data) == 0 || stateWriteAuthorized(ctx) {
+		return nil
+	}
+	field, ok := s.schema.FieldRoles[def.RoleState]
+	if !ok {
+		return nil // no lifecycle to protect
+	}
+	if _, writing := data[field]; !writing {
+		return nil
+	}
+	return &runtime.FieldRoleError{
+		EntityName: s.schema.QualifiedName,
+		FieldName:  field,
+		Role:       string(def.RoleState),
+		Operation:  "update",
+		Reason: "lifecycle state changes through a declared action, not by writing the field; " +
+			"this applies to every caller, including a custom action handler writing " +
+			"through ActionContext.Repo",
+	}
+}
+
 func (s *EntityService) Update(
 	ctx context.Context, id uuid.UUID, data map[string]any, actor *def.Actor, expectedRowVersion *int64,
 ) (*def.EntityRecord, error) {
@@ -216,6 +271,10 @@ func (s *EntityService) Update(
 		// any transaction of their own, but they now run inside this one
 		// because the surrounding read had to move in. That is strictly
 		// safer than before and changes no hook's contract.
+		// Field-role guard, before validation or any write.
+		if txErr := s.guardStateField(txCtx, data); txErr != nil {
+			return txErr
+		}
 		patched, txErr := s.pipeline.RunBeforeUpdate(pctx, current)
 		if txErr != nil {
 			return txErr

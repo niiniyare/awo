@@ -6,7 +6,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -24,7 +23,6 @@ import (
 	"awo.so/awo/filter"
 	"awo.so/awo/idempotency"
 	"awo.so/awo/runtime"
-	"awo.so/awo/runtime/tenant"
 )
 
 // EntityHandler handles CRUD + action operations for a single entity type.
@@ -32,6 +30,15 @@ type EntityHandler struct {
 	schema  *compiler.EntitySchema
 	svc     *service.EntityService
 	actions *service.ActionContextFactory
+
+	// authz is the policy evaluator, so the executor enforces authorization
+	// on every path rather than relying on route middleware alone — a
+	// background job or internal caller reaching the executor directly gets
+	// the same check an HTTP request does.
+	authz auth.PolicyEvaluator
+
+	// executor is built lazily by exec() and cached.
+	executor *service.Executor
 
 	// idem is the idempotency store. Nil disables idempotency, which is the
 	// correct default for a deployment that has not run the migration yet:
@@ -54,6 +61,14 @@ func NewEntityHandler(schema *compiler.EntitySchema, svc *service.EntityService,
 // one effect. Returns the handler for chaining.
 func (h *EntityHandler) WithIdempotency(store idempotency.Store) *EntityHandler {
 	h.idem = store
+	h.executor = nil
+	return h
+}
+
+// WithAuthz attaches the policy evaluator the executor consults.
+func (h *EntityHandler) WithAuthz(a auth.PolicyEvaluator) *EntityHandler {
+	h.authz = a
+	h.executor = nil
 	return h
 }
 
@@ -68,134 +83,6 @@ const replayHeader = "X-Idempotency-Replay"
 // maxIdempotencyKeyLen bounds the stored key. The column is VARCHAR(255);
 // refusing a longer key with a clear message beats a database error.
 const maxIdempotencyKeyLen = 255
-
-// idempotentCreate runs a create under the caller's idempotency key.
-//
-// Everything happens in ONE transaction: the claim, the insert, its audit
-// record, its outbox event and the stored result. repo.WithTx is reentrant,
-// so svc.Create joins this transaction rather than opening a second one —
-// which is what makes "the business effect and the record of it agree" true
-// by construction rather than by timing.
-func (h *EntityHandler) idempotentCreate(
-	c *fiber.Ctx, body map[string]any, actor *def.Actor, key string,
-) error {
-	if h.idem == nil {
-		return h.handleError(c, &runtime.BusinessError{
-			Code: "idempotency.not_configured",
-			Message: "this server cannot honour " + idempotencyHeader +
-				"; retry without it only if a duplicate is acceptable",
-			Status: 501,
-		})
-	}
-	if len(key) > maxIdempotencyKeyLen {
-		return h.handleError(c, &runtime.ValidationError{Fields: map[string]string{
-			idempotencyHeader: fmt.Sprintf("must be at most %d characters", maxIdempotencyKeyLen),
-		}})
-	}
-
-	tc, ok := tenant.TryFromContext(c.UserContext())
-	if !ok {
-		return h.handleError(c, &runtime.BusinessError{
-			Code:    "idempotency.no_tenant",
-			Message: "idempotency requires a resolved tenant",
-			Status:  500,
-		})
-	}
-	if actor == nil || actor.UserID == uuid.Nil {
-		// The actor scopes the stored response. Without an authenticated
-		// principal there is nothing to scope it to, and replaying across
-		// principals is the one thing this must never do.
-		return h.handleError(c, &runtime.BusinessError{
-			Code:    "idempotency.no_actor",
-			Message: "idempotency requires an authenticated principal",
-			Status:  401,
-		})
-	}
-
-	id := idempotency.Identity{
-		TenantID: tc.TenantID,
-		ActorID:  actor.UserID,
-		// Operation, not just entity: the same key against create and
-		// cancel are different requests.
-		Operation: h.schema.QualifiedName + ":create",
-		Key:       key,
-	}
-	hash := idempotency.Fingerprint(body)
-
-	var (
-		created  *def.EntityRecord
-		replayed *idempotency.Record
-		conflict *idempotency.Record
-	)
-	err := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
-		outcome, rec, err := h.idem.Claim(txCtx, id, hash, idempotency.DefaultTTL)
-		if err != nil {
-			return err
-		}
-		switch outcome {
-		case idempotency.OutcomeReplay:
-			replayed = rec
-			return nil
-		case idempotency.OutcomeConflict:
-			conflict = rec
-			return nil
-		case idempotency.OutcomeInProgress:
-			return &runtime.BusinessError{
-				Code:    "idempotency.in_progress",
-				Message: "a request with this key is still being processed; retry shortly",
-				Status:  409,
-			}
-		}
-
-		created, err = h.svc.Create(txCtx, body, actor)
-		if err != nil {
-			return err
-		}
-		result, err := json.Marshal(h.recordToResponse(created))
-		if err != nil {
-			return fmt.Errorf("idempotency: encode result: %w", err)
-		}
-		return h.idem.Complete(txCtx, id, fiber.StatusCreated, result)
-	})
-	if err != nil {
-		return h.handleError(c, err)
-	}
-
-	switch {
-	case conflict != nil:
-		return h.handleError(c, &runtime.ConflictError{
-			EntityName: h.schema.QualifiedName,
-			ID:         key,
-		})
-	case replayed != nil:
-		// The stored body is replayed verbatim. It was produced by
-		// recordToResponse for this same principal, so Sensitive fields were
-		// already stripped before storage — a replay cannot widen what the
-		// original response disclosed.
-		c.Set(replayHeader, "true")
-		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
-		status := replayed.StatusCode
-		if status == 0 {
-			status = fiber.StatusCreated
-		}
-		return c.Status(status).Send(replayedEnvelope(replayed.Result))
-	}
-	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: h.recordToResponse(created)})
-}
-
-// replayedEnvelope wraps a stored result in the standard success envelope,
-// so a replay is byte-shaped like the original response rather than a
-// differently-shaped payload the client has to special-case.
-func replayedEnvelope(result []byte) []byte {
-	if len(result) == 0 {
-		result = []byte("null")
-	}
-	out := make([]byte, 0, len(result)+12)
-	out = append(out, []byte(`{"data":`)...)
-	out = append(out, result...)
-	out = append(out, '}')
-	return out
-}
 
 // List handles GET /api/v1/entities/:entity
 func (h *EntityHandler) List(c *fiber.Ctx) error {
@@ -289,14 +176,20 @@ func (h *EntityHandler) Create(c *fiber.Ctx) error {
 			Fields: map[string]string{"_body": "invalid JSON"},
 		}))
 	}
-	if key := strings.TrimSpace(c.Get(idempotencyHeader)); key != "" {
-		return h.idempotentCreate(c, body, actorFromContext(c), key)
-	}
-	created, err := h.svc.Create(c.UserContext(), body, actorFromContext(c))
+	res, err := h.exec().Execute(c.UserContext(), service.Command{
+		Entity:         h.schema.QualifiedName,
+		Operation:      service.OpCreate,
+		Data:           body,
+		IdempotencyKey: strings.TrimSpace(c.Get(idempotencyHeader)),
+		Body:           c.Body(),
+	})
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: h.recordToResponse(created)})
+	if res.Replayed {
+		c.Set(replayHeader, "true")
+	}
+	return c.Status(fiber.StatusCreated).JSON(response.Success{Data: h.recordToResponse(res.Record)})
 }
 
 // rowVersionField is the body field carrying the caller's expected
@@ -362,11 +255,22 @@ func (h *EntityHandler) Update(c *fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	updated, err := h.svc.Update(c.UserContext(), id, body, actorFromContext(c), expected)
+	res, err := h.exec().Execute(c.UserContext(), service.Command{
+		Entity:             h.schema.QualifiedName,
+		Operation:          service.OpUpdate,
+		ID:                 id,
+		Data:               body,
+		ExpectedRowVersion: expected,
+		IdempotencyKey:     strings.TrimSpace(c.Get(idempotencyHeader)),
+		Body:               c.Body(),
+	})
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	return c.JSON(response.Success{Data: h.recordToResponse(updated)})
+	if res.Replayed {
+		c.Set(replayHeader, "true")
+	}
+	return c.JSON(response.Success{Data: h.recordToResponse(res.Record)})
 }
 
 // Delete handles DELETE /api/v1/entities/:entity/:id
@@ -394,7 +298,13 @@ func (h *EntityHandler) Delete(c *fiber.Ctx) error {
 	if err != nil {
 		return h.handleError(c, err)
 	}
-	if err := h.svc.Delete(c.UserContext(), id, actorFromContext(c), expected); err != nil {
+	if _, err := h.exec().Execute(c.UserContext(), service.Command{
+		Entity:             h.schema.QualifiedName,
+		Operation:          service.OpDelete,
+		ID:                 id,
+		ExpectedRowVersion: expected,
+		IdempotencyKey:     strings.TrimSpace(c.Get(idempotencyHeader)),
+	}); err != nil {
 		return h.handleError(c, err)
 	}
 	return c.SendStatus(fiber.StatusNoContent)
@@ -481,12 +391,48 @@ func (h *EntityHandler) DeleteBatch(c *fiber.Ctx) error {
 		ids = append(ids, id)
 	}
 
+	// Batch delete does NOT go through the executor, and cannot as the
+	// contract stands. Stated here rather than left implicit, because "every
+	// mutation path uses the executor" would otherwise be a claim this route
+	// quietly falsifies.
+	//
+	// What this route does enforce: authorization (the route is mounted
+	// behind RequirePermission(..., "delete") — see api/router), tenant
+	// isolation (RLS on every statement, as the non-superuser app role), and
+	// all-or-nothing atomicity (one transaction for the whole batch,
+	// including every audit record and outbox event).
+	//
+	// What it cannot enforce: optimistic concurrency. The executor requires
+	// an expected row_version for a delete and refuses a missing one rather
+	// than defaulting it — fail-closed, deliberately. A batch request
+	// carries a list of bare ids and no versions, so routing it through
+	// OpDelete would mean either weakening that invariant for every caller
+	// or changing this endpoint's request shape. Neither belongs in a
+	// correction task.
+	//
+	// What it must therefore refuse: an entity whose profile gives it a
+	// lifecycle. Deleting a submitted document by id, with no version and no
+	// state check, is exactly the hole the executor exists to close, and no
+	// amount of per-row care in this loop closes it. A profiled entity is
+	// refused outright; everything else keeps the behaviour it has today,
+	// where the executor would add nothing this route does not already do.
+	if len(def.RequiredRoles(h.schema.Profile)) > 0 {
+		return h.handleError(c, &runtime.InvalidOperationError{
+			EntityName: h.schema.QualifiedName,
+			Operation:  "delete_batch",
+			Reason: "this entity has a lifecycle (profile " + h.schema.Profile.String() +
+				"), and batch delete cannot check state or row_version; delete each record " +
+				"individually, which goes through the executor",
+		})
+	}
+
 	actor := actorFromContext(c)
 	deleted := 0
 	err := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
 		for _, id := range ids {
-			// Batch delete is a filter-style sweep over explicit IDs with no
-			// per-row expectation, matching BulkUpdate: nil skips the check.
+			// nil expectation: see the comment above. A filter-style sweep
+			// over explicit ids has read no particular row, matching
+			// BulkUpdate.
 			if err := h.svc.Delete(txCtx, id, actor, nil); err != nil {
 				return &batchDeleteError{id: id, err: err}
 			}
@@ -560,64 +506,80 @@ func (h *EntityHandler) Action(c *fiber.Ctx, actionName string) error {
 			Fields: map[string]string{"id": "must be a valid UUID"},
 		}))
 	}
-	actionDef, ok := h.schema.ActionsByName[actionName]
-	if !ok {
-		return c.Status(fiber.StatusNotFound).JSON(response.Wrap(&runtime.BusinessError{
-			Code:    "action.not_found",
-			Message: "Action not found: " + actionName,
-			Status:  404,
-		}))
-	}
 
-	actor := actorFromContext(c)
-	rt, err := h.actions.New(c.UserContext(), h.schema.QualifiedName, id, actor)
-	if err != nil {
-		slog.Error("failed to construct action runtime",
-			"entity", h.schema.QualifiedName, "action", actionName, "err", err)
-		return c.Status(fiber.StatusInternalServerError).JSON(response.Wrap(&runtime.BusinessError{
-			Code:    "action.runtime_unavailable",
-			Message: "Action runtime could not be constructed",
-			Status:  500,
-		}))
-	}
-
-	// One transaction for the whole action (K0-6).
-	//
-	// The handler used to be called bare. Anything it wrote through
-	// ActionContext.Repo committed statement by statement, so a handler that
-	// updated two records and failed between them left the first committed —
-	// and an action that failed after writing reported the failure while
-	// keeping the write. A handler could open its own transaction via
-	// Runtime.Tx, but nothing required it, and the ones that did not were
-	// indistinguishable from the ones that did.
-	//
-	// WithTx is reentrant: a handler that still calls Runtime.Tx joins this
-	// transaction rather than nesting a second one, so no existing handler
-	// changes behaviour beyond gaining atomicity.
-	//
-	// Not yet covered, and deliberately so: a custom action still writes no
-	// audit record of its own and its writes are not row_version-checked
-	// (def.ActionEntityRepo passes no expectation — see api/service's
-	// action_repo.go). Both belong to the K1 executor, which takes ownership
-	// of actions; wiring them here would mean building half an executor in
-	// the HTTP layer and then removing it.
-	var result any
-	txErr := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
-		actx := &def.ActionContext{
-			Ctx:      txCtx,
-			RecordID: id,
-			Actor:    actor,
-			Body:     c.Body(),
-			Runtime:  rt,
+	// A body is optional on an action. When present it is decoded so that an
+	// expected row_version can be read out of it, exactly as PATCH does.
+	var body map[string]any
+	if len(c.Body()) > 0 {
+		if err := json.Unmarshal(c.Body(), &body); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
+				Fields: map[string]string{"_body": "invalid JSON"},
+			}))
 		}
-		var hErr error
-		result, hErr = actionDef.HandlerFunc(actx)
-		return hErr
-	})
-	if txErr != nil {
-		return h.handleError(c, txErr)
 	}
-	return c.JSON(response.Success{Data: result})
+
+	// A lifecycle action changes the document, so it needs the same
+	// concurrency protection as an update: without it, two clients reading
+	// the same draft could both submit it. An action that changes no state
+	// does not, so the expectation is required only when the declaration
+	// says the action moves the document.
+	var expected *int64
+	if a, ok := h.schema.ActionsByName[actionName]; ok && a.To != "" {
+		if body == nil {
+			body = map[string]any{}
+		}
+		expected, err = takeExpectedRowVersion(body)
+		if err != nil {
+			return h.handleError(c, err)
+		}
+	}
+
+	res, err := h.exec().Execute(c.UserContext(), service.Command{
+		Entity:             h.schema.QualifiedName,
+		Operation:          service.OpAction,
+		Action:             actionName,
+		ID:                 id,
+		Data:               body,
+		ExpectedRowVersion: expected,
+		IdempotencyKey:     strings.TrimSpace(c.Get(idempotencyHeader)),
+		Body:               c.Body(),
+	})
+	if err != nil {
+		return h.handleError(c, err)
+	}
+	if res.Replayed {
+		c.Set(replayHeader, "true")
+	}
+	// The handler's own return value is the action's result when it produced
+	// one; otherwise the resulting record, so a pure transition still tells
+	// the client what the document now looks like (its new state and its new
+	// row_version, which the client needs for its next write).
+	if res.ActionResult != nil {
+		return c.JSON(response.Success{Data: res.ActionResult})
+	}
+	return c.JSON(response.Success{Data: h.recordToResponse(res.Record)})
+}
+
+// exec returns the executor for this entity, building it on first use from
+// the collaborators the handler already holds.
+//
+// Built here rather than injected so that every route reaches the same
+// enforcement boundary without the router having to thread a second object
+// through: the executor is a view over the service, the evaluator and the
+// idempotency store, not a separate subsystem.
+func (h *EntityHandler) exec() *service.Executor {
+	if h.executor != nil {
+		return h.executor
+	}
+	x := service.NewExecutor(h.schema, h.svc).WithActions(h.actions)
+	if h.authz != nil {
+		x = x.WithAuthz(h.authz)
+	}
+	if h.idem != nil {
+		x = x.WithIdempotency(h.idem)
+	}
+	h.executor = x
+	return x
 }
 
 // -------------------------------------------------------------------------

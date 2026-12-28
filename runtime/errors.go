@@ -3,6 +3,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ValidationError is a field-level validation failure. It maps to HTTP 422.
@@ -98,6 +99,70 @@ func (e *ConflictError) Error() string {
 	}
 	return fmt.Sprintf("%s %s was modified by another request: expected row_version %d",
 		e.EntityName, e.ID, e.Expected)
+}
+
+// InvalidOperationError signals that the requested operation does not exist
+// for this entity, or is not available in the caller's situation.
+//
+// Distinct from NotFoundError, which is about a missing record: here the
+// record may be perfectly present and the operation simply is not one this
+// entity offers. Collapsing the two would tell a caller their document had
+// vanished when they had merely misspelled an action.
+type InvalidOperationError struct {
+	EntityName string
+	Operation  string
+	Reason     string
+}
+
+func (e *InvalidOperationError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("operation %q is not available on %s: %s", e.Operation, e.EntityName, e.Reason)
+	}
+	return fmt.Sprintf("operation %q is not available on %s", e.Operation, e.EntityName)
+}
+
+// InvalidTransitionError signals that a lifecycle action was invoked against
+// a document in a state the action does not accept.
+//
+// It names both the current and the permitted states, because the useful
+// question after a refused transition is always "then what state is it in",
+// and making the caller issue another request to find out is a poor trade
+// for a few bytes.
+type InvalidTransitionError struct {
+	EntityName string
+	ID         string
+	Operation  string
+	From       string
+	Allowed    []string
+}
+
+func (e *InvalidTransitionError) Error() string {
+	if len(e.Allowed) == 0 {
+		return fmt.Sprintf("%s %s: %q cannot be applied in state %q",
+			e.EntityName, e.ID, e.Operation, e.From)
+	}
+	return fmt.Sprintf("%s %s: %q cannot be applied in state %q; it applies in %s",
+		e.EntityName, e.ID, e.Operation, e.From, strings.Join(e.Allowed, ", "))
+}
+
+// FieldRoleError signals an attempt to write a field whose role forbids it
+// through the attempted operation — a lifecycle state sent as a field value,
+// or a generated identifier renumbered by an update.
+//
+// It is a client error rather than a validation error in the ordinary sense:
+// the value may be perfectly valid, and the problem is that this operation
+// may not set this field at all.
+type FieldRoleError struct {
+	EntityName string
+	FieldName  string
+	Role       string
+	Operation  string
+	Reason     string
+}
+
+func (e *FieldRoleError) Error() string {
+	return fmt.Sprintf("%s.%s has role %q and cannot be set by %q: %s",
+		e.EntityName, e.FieldName, e.Role, e.Operation, e.Reason)
 }
 
 // PermissionError signals that the authenticated actor lacks the required
@@ -203,6 +268,24 @@ func HTTPStatus(err error) int {
 	var ce *ConflictError
 	if errors.As(err, &ce) {
 		return 409
+	}
+	// A refused transition and a forbidden field write are both "your
+	// request cannot be applied to this document as it stands", which is a
+	// 409 rather than a 422: the payload is well-formed, the document's
+	// state is what refuses it.
+	var ite *InvalidTransitionError
+	if errors.As(err, &ite) {
+		return 409
+	}
+	var fre *FieldRoleError
+	if errors.As(err, &fre) {
+		return 409
+	}
+	// An operation that does not exist for this entity is a 404 on the
+	// operation, not on the record.
+	var ioe *InvalidOperationError
+	if errors.As(err, &ioe) {
+		return 404
 	}
 	var be *BusinessError
 	if errors.As(err, &be) {

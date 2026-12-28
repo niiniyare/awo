@@ -272,6 +272,12 @@ func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOpti
 		if opts.Pool != nil {
 			h = h.WithIdempotency(contrib.NewIdempotencyStore(opts.Pool))
 		}
+		// The executor consults the evaluator itself, so authorization holds
+		// on every path into it — not only on requests that passed through
+		// the route middleware.
+		if opts.Authz != nil {
+			h = h.WithAuthz(opts.Authz)
+		}
 
 		// RoutePrefix is already the full path "/api/v1/{module}/{resource}".
 		// Fiber groups interpret the path relative to the app, not the parent group,

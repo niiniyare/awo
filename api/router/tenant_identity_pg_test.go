@@ -24,10 +24,14 @@ package router_test
 // way.
 
 import (
+	"awo.so/awo/events"
+	"awo.so/awo/events/outbox"
+	outboxmigrations "awo.so/awo/events/outbox/migrations"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -154,6 +158,7 @@ type harnessOpt func(*harnessCfg)
 
 type harnessCfg struct {
 	audit      bool
+	outbox     bool
 	sdui       *sdui_engine.Engine
 	linkLabels bool
 }
@@ -179,12 +184,38 @@ func (c harnessCfg) linkResolver(pool *pgxpool.Pool) driver.LinkLabelResolver {
 	return contribpgx.NewLinkResolver(pool)
 }
 
+// readOutboxMigrationForHarness reads the real events_outbox migration, so
+// the harness exercises the shipped schema rather than a hand-written copy.
+func readOutboxMigrationForHarness(t *testing.T) string {
+	t.Helper()
+	fsys := outboxmigrations.SQLFS()
+	entries, err := fs.ReadDir(fsys, ".")
+	require.NoError(t, err)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".up.sql") {
+			b, rErr := fs.ReadFile(fsys, e.Name())
+			require.NoError(t, rErr)
+			return string(b)
+		}
+	}
+	t.Fatal("no events_outbox .up.sql embedded")
+	return ""
+}
+
 // withLinkLabels wires the real contrib/pgx link-label resolver.
 func withLinkLabels() harnessOpt { return func(c *harnessCfg) { c.linkLabels = true } }
 
 // withAudit installs the real platform_audit_log table and a real
 // audit.TransactionalWriter, so mutations produce genuine audit records.
 func withAudit() harnessOpt { return func(c *harnessCfg) { c.audit = true } }
+
+// withOutbox installs the real events_outbox table and a real
+// outbox.OutboxWriter, so lifecycle events are genuinely persisted.
+//
+// Without it the router substitutes events.NoopPublisher and every
+// outbox-row assertion compares zero to zero — a pass that proves nothing
+// about persistence.
+func withOutbox() harnessOpt { return func(c *harnessCfg) { c.outbox = true } }
 
 // withSDUI mounts a real SDUI engine, so the generated-screen endpoints are
 // exercised behind the same middleware chain as the entity API.
@@ -241,6 +272,10 @@ func setupIdentityHarnessFor(
 		require.NoError(t, aErr, "read real platform_audit_log migration")
 		testdb.ApplySQL(t, pool, string(auditMigration))
 		testdb.ApplySQL(t, pool, `GRANT SELECT, INSERT ON platform_audit_log TO `+testdb.AppRole+`;`)
+	}
+
+	if cfg.outbox {
+		testdb.ApplySQL(t, pool, readOutboxMigrationForHarness(t))
 	}
 
 	reg, err := registry.BuildFrom([]def.EntityDefinition{entityDef, &platformtenant.Definition})
@@ -325,6 +360,12 @@ func setupIdentityHarnessFor(
 		Authz:        evaluator,
 		AuditWriter:  auditWriter,
 		AuditQueryer: cfg.auditQueryer(pool),
+		EventPublisher: func() events.Publisher {
+			if !cfg.outbox {
+				return nil // the router substitutes events.NoopPublisher
+			}
+			return outbox.NewWriter(pool)
+		}(),
 		LinkResolver: cfg.linkResolver(pool),
 		SDUIEngine:   cfg.sdui,
 	}))

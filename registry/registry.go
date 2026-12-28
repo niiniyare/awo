@@ -418,9 +418,16 @@ func validateDefinition(d def.EntityDefinition, byQName map[string]def.EntityDef
 		}
 		actionNames[a.Name] = true
 
-		if a.HandlerFunc == nil {
+		// A handler is required unless the action is a pure lifecycle
+		// transition: there the executor performs the state change itself
+		// from the declared To state, so demanding a handler would force
+		// every module to write the same empty function (K1-3). An action
+		// that neither declares a transition nor supplies a handler does
+		// nothing at all, which is still refused.
+		if a.HandlerFunc == nil && a.To == "" {
 			errs = append(errs, fmt.Sprintf(
-				"entity %q: action %q has nil HandlerFunc", qname, a.Name,
+				"entity %q: action %q has neither a HandlerFunc nor a declared transition, "+
+					"so invoking it would do nothing", qname, a.Name,
 			))
 		}
 	}
