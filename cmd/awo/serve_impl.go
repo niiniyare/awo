@@ -261,7 +261,7 @@ func startServer(cfg ServeConfig) error {
 
 	default:
 		iamAuth = iamModule.Auth
-		evaluator, err = auth.NewCasbinEvaluator(result.Schema.CapabilityGrants, rolePerms)
+		evaluator, err = auth.NewCasbinEvaluator(result.Schema.PermissionGrants, rolePerms)
 		if err != nil {
 			return fmt.Errorf("serve: casbin evaluator init failed, authorization cannot be enforced: %w", err)
 		}

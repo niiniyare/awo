@@ -36,7 +36,7 @@
 // [PolicyEvaluator] is the single enforcement point for all capability
 // decisions. The runtime consults it at the AUTHORIZE pipeline stage before
 // every mutation and route handler. The default Casbin implementation loads
-// [compiler.CapabilityGrant] records at startup and pairs them with
+// [compiler.PermissionGrant] records at startup and pairs them with
 // role-to-permission mappings from the IAM module.
 //
 // Platform admins ("role:platform-admin") bypass [PolicyEvaluator] entirely;

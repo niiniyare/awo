@@ -151,13 +151,13 @@ func SchemaFingerprint(es *compiler.EntitySchema) string {
 
 // ViewerAdapter wraps an auth.ViewerContext and implements sduictx.ViewerContext.
 //
-// The adapter uses a pre-indexed CapabilityGrant map to translate permission
+// The adapter uses a pre-indexed PermissionGrant map to translate permission
 // identifiers (like "finance.invoice.read_sensitive") into PolicyEvaluator
 // calls. This index is built once per CompiledSchema — not per request.
 //
 // Construction:
 //
-//	grants := adapt.BuildGrantIndex(compiledSchema.CapabilityGrants)
+//	grants := adapt.BuildGrantIndex(compiledSchema.PermissionGrants)
 //	adapter := adapt.NewViewerAdapter(ctx, viewer, evaluator, grants)
 type ViewerAdapter struct {
 	inner     auth.ViewerContext
@@ -214,10 +214,10 @@ func (a ViewerAdapter) HasPermission(permID string) bool {
 	return ok2
 }
 
-// BuildGrantIndex builds an O(1) permission ID lookup from a CapabilityGrant slice.
+// BuildGrantIndex builds an O(1) permission ID lookup from a PermissionGrant slice.
 // Call once at startup (after Compile) and pass the result to NewViewerAdapter.
 // The returned map is read-only and safe for concurrent use.
-func BuildGrantIndex(grants []auth.CapabilityGrant) map[string]grantEntry {
+func BuildGrantIndex(grants []auth.PermissionGrant) map[string]grantEntry {
 	idx := make(map[string]grantEntry, len(grants))
 	for _, g := range grants {
 		idx[g.Permission] = grantEntry{entity: g.Entity, action: g.Action}

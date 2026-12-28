@@ -10,7 +10,7 @@ package def
 // (e.g. "submit", "approve", "cancel", "send_email").
 type ActionDef struct {
 	// Name is the stable identifier for this action. Used in the URL path,
-	// CapabilityGrant action values, and Temporal workflow trigger matching.
+	// PermissionGrant action values, and Temporal workflow trigger matching.
 	// Convention: lowercase, underscore-separated verb (e.g. "submit",
 	// "send_email", "request_approval").
 	Name string

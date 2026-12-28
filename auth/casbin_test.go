@@ -49,9 +49,9 @@ func (v *testViewer) Actor() *def.Actor {
 	}
 }
 
-// testGrants returns a minimal set of CapabilityGrants for finance_invoice.
-func testGrants() []auth.CapabilityGrant {
-	return []auth.CapabilityGrant{
+// testGrants returns a minimal set of PermissionGrants for finance_invoice.
+func testGrants() []auth.PermissionGrant {
+	return []auth.PermissionGrant{
 		{Permission: "finance.invoice.create", Entity: "finance_invoice", Action: "create"},
 		{Permission: "finance.invoice.read", Entity: "finance_invoice", Action: "read"},
 		{Permission: "finance.invoice.update", Entity: "finance_invoice", Action: "write"},
@@ -251,7 +251,7 @@ func TestCasbinEvaluator_Reload(t *testing.T) {
 func TestCasbinEvaluator_DenyByDefault_NoPermissionsDeclared(t *testing.T) {
 	// Entity with no capability grants = deny all non-platform-admin
 	eval, err := auth.NewCasbinEvaluator(
-		[]auth.CapabilityGrant{}, // no grants
+		[]auth.PermissionGrant{}, // no grants
 		[]auth.RolePermission{},  // no role perms
 	)
 	require.NoError(t, err)

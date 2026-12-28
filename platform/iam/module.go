@@ -30,7 +30,7 @@
 //	m := iam.New(db, sessions, tokenCache)
 //	m.RegisterRoutes(app)
 //	rolePerms, _ := m.Auth.LoadRolePermissions(ctx)
-//	evaluator, _ := auth.NewCasbinEvaluator(schema.CapabilityGrants, rolePerms)
+//	evaluator, _ := auth.NewCasbinEvaluator(schema.PermissionGrants, rolePerms)
 //
 // # Framework boundaries
 //

@@ -367,8 +367,8 @@ func TestBuildLookup_Multiple(t *testing.T) {
 	}
 }
 
-// TestEmitCapabilityGrants_AllSlots verifies grants from all PermissionSet slots.
-func TestEmitCapabilityGrants_AllSlots(t *testing.T) {
+// TestEmitPermissionGrants_AllSlots verifies grants from all PermissionSet slots.
+func TestEmitPermissionGrants_AllSlots(t *testing.T) {
 	es := &EntitySchema{
 		QualifiedName: "mod_item",
 		Permissions: def.PermissionSet{
@@ -382,7 +382,7 @@ func TestEmitCapabilityGrants_AllSlots(t *testing.T) {
 			},
 		},
 	}
-	grants := emitCapabilityGrants(es)
+	grants := emitPermissionGrants(es)
 	// 4 CRUD + 2 action = 6
 	if len(grants) != 6 {
 		t.Errorf("expected 6 grants, got %d", len(grants))
@@ -401,10 +401,10 @@ func TestEmitCapabilityGrants_AllSlots(t *testing.T) {
 	}
 }
 
-// TestEmitCapabilityGrants_Empty verifies no grants for empty PermissionSet.
-func TestEmitCapabilityGrants_Empty(t *testing.T) {
+// TestEmitPermissionGrants_Empty verifies no grants for empty PermissionSet.
+func TestEmitPermissionGrants_Empty(t *testing.T) {
 	es := &EntitySchema{QualifiedName: "mod_x", Permissions: def.PermissionSet{}}
-	grants := emitCapabilityGrants(es)
+	grants := emitPermissionGrants(es)
 	if len(grants) != 0 {
 		t.Errorf("expected 0 grants for empty PermissionSet, got %d", len(grants))
 	}
@@ -450,8 +450,8 @@ func TestCompile_EdgeTarget_Resolved(t *testing.T) {
 	}
 }
 
-// TestCompile_CapabilityGrants_InSchema verifies grants are in the compiled schema.
-func TestCompile_CapabilityGrants_InSchema(t *testing.T) {
+// TestCompile_PermissionGrants_InSchema verifies grants are in the compiled schema.
+func TestCompile_PermissionGrants_InSchema(t *testing.T) {
 	d := &def.SystemDefinition{
 		Name: "mod_item", Module: "mod", Label: "Item", LabelPlural: "Items",
 		Permissions: def.PermissionSet{
@@ -460,8 +460,8 @@ func TestCompile_CapabilityGrants_InSchema(t *testing.T) {
 		},
 	}
 	schema := buildSchema(t, []def.EntityDefinition{d})
-	if len(schema.CapabilityGrants) == 0 {
-		t.Error("expected CapabilityGrants in compiled schema")
+	if len(schema.PermissionGrants) == 0 {
+		t.Error("expected PermissionGrants in compiled schema")
 	}
 }
 

@@ -15,10 +15,10 @@ package def
 //
 // The platform-admin role bypasses all authorization checks unconditionally and
 // is never referenced here — the PolicyEvaluator short-circuits it before
-// consulting the compiled CapabilityGrants.
+// consulting the compiled PermissionGrants.
 //
-// The compiler transforms PermissionSet values into [CapabilityGrant] records.
-// The PolicyEvaluator loads CapabilityGrants and a separate role-to-permission
+// The compiler transforms PermissionSet values into [PermissionGrant] records.
+// The PolicyEvaluator loads PermissionGrants and a separate role-to-permission
 // mapping to resolve authorization decisions at request time.
 type PermissionSet struct {
 	// Create lists permission identifiers required to create new records.

@@ -4,14 +4,14 @@ import "context"
 
 // FieldDef describes a single field on an entity. The compiler translates a
 // FieldDef into a SQL column definition, an index (if applicable), an amis
-// form widget, a CapabilityGrant scope key, and a Filter DSL predicate builder.
+// form widget, a PermissionGrant scope key, and a Filter DSL predicate builder.
 type FieldDef struct {
 	// Name is the stable snake_case identifier for this field. It is used in:
 	//   - SQL column name
 	//   - API JSON key
 	//   - Filter DSL predicates
 	//   - Redis cache keys
-	//   - CapabilityGrant entity identifiers
+	//   - PermissionGrant entity identifiers
 	// Never rename a field after data has been persisted.
 	Name string
 
@@ -279,6 +279,15 @@ type FieldDef struct {
 	// reset to its zero value. Used for cascading selects and dependent lookups.
 	// Example: a "product_variant" field clears when "product" changes.
 	ClearOn []string
+	// Role declares what this field MEANS to the lifecycle, as opposed to
+	// what it stores — see [FieldRole]. The zero value is no role, which is
+	// the normal case.
+	//
+	// Roles are explicit metadata and are never inferred from a field's
+	// name: a naming convention is one a module can break silently, and the
+	// executor reads these to decide whether a state transition is
+	// permitted and which facts an approval was granted against.
+	Role FieldRole
 }
 
 // FieldValidator is a custom validation function for a single field value.

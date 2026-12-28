@@ -128,7 +128,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	slog.Info("schema compiled",
 		"entities", len(schema.Entities),
 		"routes", len(schema.Routes),
-		"capability_grants", len(schema.CapabilityGrants),
+		"capability_grants", len(schema.PermissionGrants),
 	)
 
 	return &Result{Pool: pool, Redis: rdb, Schema: schema}, nil

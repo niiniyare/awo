@@ -35,15 +35,15 @@ type CompiledSchema struct {
 	// consumed by the API layer to register Fiber routes.
 	Routes []RouteDescriptor
 
-	// CapabilityGrants is the engine-agnostic list of capability assertions
+	// PermissionGrants is the engine-agnostic list of capability assertions
 	// derived from PermissionSet declarations at compile time. Each grant
 	// binds a permission identifier to an entity + action pair. Consumed by
 	// the PolicyEvaluator implementation at startup (ADR-011).
 	//
-	// The type is [auth.CapabilityGrant] (not a compiler-local type) so that
+	// The type is [auth.PermissionGrant] (not a compiler-local type) so that
 	// the auth package is self-contained and extractable without a compiler
 	// dependency.
-	CapabilityGrants []auth.CapabilityGrant
+	PermissionGrants []auth.PermissionGrant
 
 	// Graph is the cross-entity dependency graph derived from FieldTypeLink and
 	// EdgeDef declarations. Built during compilation after link resolution.
@@ -96,6 +96,16 @@ type EntitySchema struct {
 	// Propagated from EntityDefinition.EntityScope() at compile time.
 	Scope def.Scope
 
+	// Profile is the entity's resolved kind — see [def.Profile]. Empty means
+	// unprofiled: a migration state in which the entity's behaviour is
+	// unchanged and it is listed by [CompiledSchema.UnprofiledEntities].
+	Profile def.Profile
+
+	// FieldRoles maps each declared lifecycle role to the field that carries
+	// it, resolved and validated at compile time. A role appears at most
+	// once. Empty for an entity that declares no roles.
+	FieldRoles map[def.FieldRole]string
+
 	// AllowAudit indicates whether the framework writes audit records for
 	// mutations to this entity. Propagated from EntityDefinition.AllowAudit().
 	AllowAudit bool
@@ -144,7 +154,7 @@ type EntitySchema struct {
 	// Format: module + "." + local_name  (e.g. "iam.user", "finance.invoice").
 	WorkflowNamespace string
 
-	// PermissionNamespace is the entity namespace used in CapabilityGrant.Entity.
+	// PermissionNamespace is the entity namespace used in PermissionGrant.Entity.
 	// Equals QualifiedName  (e.g. "iam_user", "finance_invoice").
 	PermissionNamespace string
 
@@ -537,6 +547,16 @@ func (c *compiler) compile() (*CompiledSchema, error) {
 		}
 	}
 
+	// Phase 2.65: resolve and validate each entity's profile and field roles.
+	// Runs before the dependency graph so a bad declaration is reported with
+	// the other metadata errors rather than after a graph failure hides it.
+	for _, es := range schema.Entities {
+		schema.Diagnostics = append(schema.Diagnostics, resolveProfileAndRoles(es)...)
+	}
+	if schema.Diagnostics.HasErrors() {
+		return nil, schema.Diagnostics.AsError()
+	}
+
 	// Phase 2.7: build dependency graph and check for circular FKs / orphaned links.
 	qualifiedNames := make(map[string]bool, len(schema.Entities))
 	for _, es := range schema.Entities {
@@ -554,9 +574,9 @@ func (c *compiler) compile() (*CompiledSchema, error) {
 		schema.Routes = append(schema.Routes, emitRoutes(es)...)
 	}
 
-	// Phase 4: emit CapabilityGrants from PermissionSet permission identifiers.
+	// Phase 4: emit PermissionGrants from PermissionSet permission identifiers.
 	for _, es := range schema.Entities {
-		schema.CapabilityGrants = append(schema.CapabilityGrants, emitCapabilityGrants(es)...)
+		schema.PermissionGrants = append(schema.PermissionGrants, emitPermissionGrants(es)...)
 	}
 
 	return schema, nil
@@ -599,24 +619,27 @@ func buildEntitySchema(d def.EntityDefinition) *EntitySchema {
 		Checks:              d.EntityChecks(),
 		ExternalSchema:      d.HasExternalSchema(),
 		Permissions:         d.EntityPermissions(),
-		Hooks:               d.EntityHooks(),
-		WorkflowTriggers:    d.EntityWorkflowTriggers(),
-		PageBuilders:        d.EntityPageBuilders(),
-		Layout:              d.EntityLayout(),
-		FieldsByName:        make(map[string]def.FieldDef),
-		EdgesByName:         make(map[string]def.EdgeDef),
-		ActionsByName:       make(map[string]def.ActionDef),
-		FieldValidators:     make(map[string][]def.FieldValidator),
-		DefaultValues:       make(map[string]func() any),
-		RequiredFields:      make(map[string]bool),
-		ImmutableFields:     make(map[string]bool),
-		SensitiveFields:     make(map[string]bool),
-		ReadOnlyFields:      make(map[string]bool),
-		SearchableFields:    make(map[string]bool),
-		LinkTargets:         make(map[string]*EntitySchema),
-		FieldLookups:        make(map[string]*CompiledLookup),
-		DynamicLookups:      make(map[string]*CompiledDynamicLookup),
-		EdgeTargets:         make(map[string]*EntitySchema),
+		// Raw, not yet validated — Phase 2.65 validates and clears it if the
+		// profile is not one of the seven.
+		Profile:          def.ProfileOf(d),
+		Hooks:            d.EntityHooks(),
+		WorkflowTriggers: d.EntityWorkflowTriggers(),
+		PageBuilders:     d.EntityPageBuilders(),
+		Layout:           d.EntityLayout(),
+		FieldsByName:     make(map[string]def.FieldDef),
+		EdgesByName:      make(map[string]def.EdgeDef),
+		ActionsByName:    make(map[string]def.ActionDef),
+		FieldValidators:  make(map[string][]def.FieldValidator),
+		DefaultValues:    make(map[string]func() any),
+		RequiredFields:   make(map[string]bool),
+		ImmutableFields:  make(map[string]bool),
+		SensitiveFields:  make(map[string]bool),
+		ReadOnlyFields:   make(map[string]bool),
+		SearchableFields: make(map[string]bool),
+		LinkTargets:      make(map[string]*EntitySchema),
+		FieldLookups:     make(map[string]*CompiledLookup),
+		DynamicLookups:   make(map[string]*CompiledDynamicLookup),
+		EdgeTargets:      make(map[string]*EntitySchema),
 	}
 
 	// Table name: system entities use QualifiedName as table name;
@@ -811,34 +834,34 @@ func emitRoutes(es *EntitySchema) []RouteDescriptor {
 	return routes
 }
 
-// emitCapabilityGrants converts a compiled EntitySchema's PermissionSet into
-// a flat list of CapabilityGrant records. Each permission identifier in the
-// PermissionSet produces exactly one CapabilityGrant binding that identifier
+// emitPermissionGrants converts a compiled EntitySchema's PermissionSet into
+// a flat list of PermissionGrant records. Each permission identifier in the
+// PermissionSet produces exactly one PermissionGrant binding that identifier
 // to the entity and operation it controls.
 //
 // The resulting grants are loaded by the PolicyEvaluator at startup. The
 // evaluator pairs them with a separate role-to-permission mapping (managed by
 // the IAM module) to resolve authorization decisions. No role names appear here.
-func emitCapabilityGrants(es *EntitySchema) []auth.CapabilityGrant {
+func emitPermissionGrants(es *EntitySchema) []auth.PermissionGrant {
 	perms := es.Permissions
 	entity := es.QualifiedName
 
-	var grants []auth.CapabilityGrant
+	var grants []auth.PermissionGrant
 	for _, perm := range perms.Create {
-		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: "create"})
+		grants = append(grants, auth.PermissionGrant{Permission: perm, Entity: entity, Action: "create"})
 	}
 	for _, perm := range perms.Read {
-		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: "read"})
+		grants = append(grants, auth.PermissionGrant{Permission: perm, Entity: entity, Action: "read"})
 	}
 	for _, perm := range perms.Write {
-		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: "write"})
+		grants = append(grants, auth.PermissionGrant{Permission: perm, Entity: entity, Action: "write"})
 	}
 	for _, perm := range perms.Delete {
-		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: "delete"})
+		grants = append(grants, auth.PermissionGrant{Permission: perm, Entity: entity, Action: "delete"})
 	}
 	for actionName, actionPerms := range perms.Actions {
 		for _, perm := range actionPerms {
-			grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: actionName})
+			grants = append(grants, auth.PermissionGrant{Permission: perm, Entity: entity, Action: actionName})
 		}
 	}
 
@@ -867,7 +890,7 @@ func emitCapabilityGrants(es *EntitySchema) []auth.CapabilityGrant {
 			return
 		}
 		seen[key] = struct{}{}
-		grants = append(grants, auth.CapabilityGrant{Permission: perm, Entity: entity, Action: actionName})
+		grants = append(grants, auth.PermissionGrant{Permission: perm, Entity: entity, Action: actionName})
 	}
 	for _, action := range es.Actions {
 		if action.Permission != "" {

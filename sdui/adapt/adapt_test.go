@@ -452,7 +452,7 @@ func TestSchemaFingerprint_PermissionChangeDoesNotAffectFP(t *testing.T) {
 	// the separate PermFingerprint cache dimension. A permission ID change alone
 	// must not change SchemaFingerprint.
 	//
-	// Note: changing the permission IDs does change CapabilityGrants which
+	// Note: changing the permission IDs does change PermissionGrants which
 	// affects the PolicyEvaluator, but not the generated schema structure.
 	// However, in practice the compiler may or may not propagate permission IDs
 	// to the compiled schema in a way that affects the fingerprint.

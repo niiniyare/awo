@@ -11,20 +11,26 @@ import (
 	"github.com/casbin/casbin/v2/persist"
 )
 
-// CapabilityGrant is an engine-agnostic capability assertion derived from a
+// PermissionGrant is an engine-agnostic assertion derived from a
 // [def.PermissionSet] declaration at compile time. It binds a permission
 // identifier to the entity and operation it controls.
 //
-// CapabilityGrant deliberately contains no reference to roles, users, or any
-// specific authorization backend (ADR-011). The [PolicyEvaluator] implementation
-// loads CapabilityGrants at startup alongside a separate role-to-permission
-// mapping sourced from the IAM module to resolve authorization decisions at
-// request time.
+// PermissionGrant deliberately contains no reference to roles, users, or any
+// specific authorization backend (ADR-011). The [PolicyEvaluator]
+// implementation loads PermissionGrants at startup alongside a separate
+// role-to-permission mapping sourced from the IAM module to resolve
+// authorization decisions at request time.
 //
-// CapabilityGrant is defined in this package (not in the compiler) so that the
-// auth package is self-contained and extractable as a standalone library without
-// pulling in the compiler as a dependency.
-type CapabilityGrant struct {
+// PermissionGrant is defined in this package (not in the compiler) so that the
+// auth package is self-contained and extractable as a standalone library
+// without pulling in the compiler as a dependency.
+//
+// It was named CapabilityGrant until the kernel composition work, where
+// "capability" was given a distinct and much larger meaning — a module's
+// bundle of controls, contributions, consumers and facets. One word for both
+// would have made every later discussion ambiguous. [CapabilityGrant] remains
+// as a deprecated alias so no external caller breaks.
+type PermissionGrant struct {
 	// Permission is the permission identifier from the PermissionSet.
 	// Format: "{module}.{entity}.{operation}"
 	// e.g. "finance.invoice.create", "iam.user.read".
@@ -40,12 +46,18 @@ type CapabilityGrant struct {
 	Action string
 }
 
+// CapabilityGrant is the former name of [PermissionGrant].
+//
+// Deprecated: use PermissionGrant. This is a type alias, not a distinct type,
+// so existing code keeps compiling and values remain interchangeable.
+type CapabilityGrant = PermissionGrant
+
 // casbinModel is the Casbin RBAC model text used by the default evaluator.
 // It maps permission identifiers (p.sub) to entity+action pairs, and roles
 // to permission identifiers via g (role hierarchy / inheritance) assertions.
 //
 // Authorization flow:
-//   - Phase 1 CapabilityGrants: p, {permission}, {entity}, {action}
+//   - Phase 1 PermissionGrants: p, {permission}, {entity}, {action}
 //     e.g. p, finance.invoice.create, finance_invoice, create
 //   - Phase 2 role-to-permission: g, {role}, {permission}
 //     e.g. g, role:finance.accounts_payable, finance.invoice.create
@@ -87,7 +99,7 @@ type RolePermission struct {
 // CasbinEvaluator is the default [PolicyEvaluator] implementation. It uses
 // Casbin v2 with a two-phase in-memory policy loading strategy:
 //
-//   - Phase 1: [CapabilityGrant] values are loaded as Casbin p assertions,
+//   - Phase 1: [PermissionGrant] values are loaded as Casbin p assertions,
 //     binding permission identifiers to entity+action pairs.
 //   - Phase 2: [RolePermission] values from the IAM module are loaded as
 //     Casbin g assertions, binding role names to permission identifiers.
@@ -106,14 +118,14 @@ type CasbinEvaluator struct {
 // NewCasbinEvaluator constructs a CasbinEvaluator and loads the initial policy
 // from grants (Phase 1) and rolePerms (Phase 2).
 //
-//   - grants comes from [compiler.CompiledSchema.CapabilityGrants], emitted at
+//   - grants comes from [compiler.CompiledSchema.PermissionGrants], emitted at
 //     compile time from each entity's PermissionSet.
 //   - rolePerms comes from the IAM module's iam_role_permissions table, loaded
 //     at startup via [iam.AuthService.LoadRolePermissions].
 //
 // Returns an error only if the embedded Casbin model fails to parse (this
 // should never happen) or if a policy assertion cannot be added.
-func NewCasbinEvaluator(grants []CapabilityGrant, rolePerms []RolePermission) (*CasbinEvaluator, error) {
+func NewCasbinEvaluator(grants []PermissionGrant, rolePerms []RolePermission) (*CasbinEvaluator, error) {
 	enforcer, err := buildEnforcer(grants, rolePerms)
 	if err != nil {
 		return nil, fmt.Errorf("auth: build casbin enforcer: %w", err)
@@ -156,7 +168,7 @@ func (e *CasbinEvaluator) CanPerform(ctx context.Context, viewer ViewerContext, 
 //
 // In-flight CanPerform calls using the old enforcer complete before the swap
 // takes effect (write-lock ensures no torn reads).
-func (e *CasbinEvaluator) Reload(grants []CapabilityGrant, rolePerms []RolePermission) error {
+func (e *CasbinEvaluator) Reload(grants []PermissionGrant, rolePerms []RolePermission) error {
 	enforcer, err := buildEnforcer(grants, rolePerms)
 	if err != nil {
 		return fmt.Errorf("auth: reload casbin enforcer: %w", err)
@@ -168,9 +180,9 @@ func (e *CasbinEvaluator) Reload(grants []CapabilityGrant, rolePerms []RolePermi
 }
 
 // buildEnforcer constructs a Casbin Enforcer from the embedded model and loads
-// Phase 1 (CapabilityGrants as p assertions) and Phase 2 (RolePermissions as
+// Phase 1 (PermissionGrants as p assertions) and Phase 2 (RolePermissions as
 // g assertions) policy data programmatically.
-func buildEnforcer(grants []CapabilityGrant, rolePerms []RolePermission) (*casbinv2.Enforcer, error) {
+func buildEnforcer(grants []PermissionGrant, rolePerms []RolePermission) (*casbinv2.Enforcer, error) {
 	m, err := model.NewModelFromString(strings.TrimSpace(casbinModel))
 	if err != nil {
 		return nil, fmt.Errorf("parse casbin model: %w", err)
@@ -185,7 +197,7 @@ func buildEnforcer(grants []CapabilityGrant, rolePerms []RolePermission) (*casbi
 		return nil, fmt.Errorf("new casbin enforcer: %w", err)
 	}
 
-	// Phase 1: load CapabilityGrants as p assertions.
+	// Phase 1: load PermissionGrants as p assertions.
 	// p, {permission}, {entity}, {action}
 	// e.g. p, finance.invoice.create, finance_invoice, create
 	for _, g := range grants {

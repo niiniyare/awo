@@ -119,13 +119,13 @@ func schemaCompile(gf globalFlags) error {
 		return printJSONValue(map[string]any{
 			"entities": len(schema.Entities),
 			"routes":   len(schema.Routes),
-			"grants":   len(schema.CapabilityGrants),
+			"grants":   len(schema.PermissionGrants),
 			"warnings": len(schema.Diagnostics),
 		})
 	}
 	if !gf.Quiet {
 		fmt.Printf("compiled %d entities, %d routes, %d capability grants\n",
-			len(schema.Entities), len(schema.Routes), len(schema.CapabilityGrants))
+			len(schema.Entities), len(schema.Routes), len(schema.PermissionGrants))
 		for _, d := range schema.Diagnostics {
 			fmt.Printf("  [%s] %s\n", d.Severity, d.Message)
 		}

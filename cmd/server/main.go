@@ -278,7 +278,7 @@ func main() {
 		slog.Error("load role permissions failed", "err", err)
 		os.Exit(1)
 	}
-	evaluator, err := auth.NewCasbinEvaluator(result.Schema.CapabilityGrants, rolePerms)
+	evaluator, err := auth.NewCasbinEvaluator(result.Schema.PermissionGrants, rolePerms)
 	if err != nil {
 		slog.Error("casbin evaluator init failed", "err", err)
 		os.Exit(1)

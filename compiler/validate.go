@@ -133,7 +133,7 @@ func Validate(reg *registry.Registry) Diagnostics {
 		// Permission identifier format.
 		// PermissionSet values MUST be "{module}.{entity}.{operation}" identifiers.
 		// Role names ("role:*") are NOT allowed — they violate ADR-001/ADR-011 and
-		// produce malformed CapabilityGrant records that Casbin can never satisfy.
+		// produce malformed PermissionGrant records that Casbin can never satisfy.
 		for _, perm := range collectPermissions(d.EntityPermissions()) {
 			if strings.HasPrefix(perm, "role:") {
 				// Derive a suggested permission identifier from the entity's module+name.

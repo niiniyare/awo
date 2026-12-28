@@ -227,6 +227,14 @@ type SystemDefinition struct {
 	// See [Scope] constants for available values.
 	Scope Scope
 
+	// Profile declares what kind of thing this entity is, and with it the
+	// lifecycle the framework applies. See [Profile].
+	//
+	// The zero value leaves the entity unprofiled: its behaviour is
+	// unchanged and the compiler reports it as awaiting classification.
+	// Unprofiled is deliberately not [ProfileInternal] — see Profile's doc.
+	Profile Profile
+
 	// NoUpdatedAt declares that this entity's real table does NOT carry an
 	// "updated_at" column — set true only for a genuinely immutable-after-
 	// create table (the migration itself must omit the column and its
@@ -293,10 +301,15 @@ func (d *SystemDefinition) EntityScope() Scope {
 // EntityDefinition is a frozen contract — removing a method would break
 // every implementer — and because an entity profile will supply the only
 // legitimate exemption (Operational, Internal) from K1.
-func (d *SystemDefinition) AllowAudit() bool      { return true }
-func (d *SystemDefinition) IsSystem() bool        { return true }
-func (d *SystemDefinition) HasUpdatedAt() bool    { return !d.NoUpdatedAt }
-func (d *SystemDefinition) HasCustomFields() bool { return !d.NoCustomFields }
+func (d *SystemDefinition) AllowAudit() bool { return true }
+
+// EntityProfile implements [ProfiledDefinition]. An entity that leaves
+// Profile unset reports the empty profile, which the compiler treats as
+// unprofiled rather than as a validation failure.
+func (d *SystemDefinition) EntityProfile() Profile { return d.Profile }
+func (d *SystemDefinition) IsSystem() bool         { return true }
+func (d *SystemDefinition) HasUpdatedAt() bool     { return !d.NoUpdatedAt }
+func (d *SystemDefinition) HasCustomFields() bool  { return !d.NoCustomFields }
 
 // CustomDefinition declares a custom entity: JSONB-backed, tenant-specific
 // schema, extensible at runtime via the Metadata module.
