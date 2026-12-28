@@ -270,14 +270,33 @@ func (a *ActionContext) StartWorkflow(ctx context.Context, spec def.ActionWorkfl
 	return wid, nil
 }
 
-// Notify sends a notification through configured channels. TenantID is set
-// automatically when left zero in n. No-op when no notify function is wired.
+// Notify sends a notification through the configured channels. TenantID is
+// set automatically when left zero in n.
+//
+// It returns an error when no notification backend is wired, rather than
+// quietly succeeding. NotifyFn is currently set nowhere in the repository —
+// no platform module provides one — so before this every Notify call in
+// production returned nil and sent nothing. A module asking for an approval
+// request or an overdue notice to be delivered was told it had been. A
+// dropped notification reported as delivered cannot be noticed, retried or
+// alerted on, which makes silence the most expensive of the available
+// failures (K0-6).
+//
+// The error is a *BusinessError rather than a bare error so a custom action
+// handler can recognise "this deployment has no notification backend" and
+// decide whether that is fatal to its own operation, instead of having to
+// match on a message.
 func (a *ActionContext) Notify(ctx context.Context, n def.ActionNotification) error {
 	if n.TenantID == uuid.Nil {
 		n.TenantID = a.tenantID
 	}
 	if a.notifyFn == nil {
-		return nil
+		return &BusinessError{
+			Code: "notification.not_configured",
+			Message: "no notification backend is wired, so this notification was not sent; " +
+				"configure one on the ActionContext factory (NotifyFn)",
+			Status: 500,
+		}
 	}
 	return a.notifyFn(ctx, n)
 }

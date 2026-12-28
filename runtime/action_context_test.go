@@ -305,16 +305,26 @@ func TestActionContext_Cache_NotNil(t *testing.T) {
 	}
 }
 
-func TestActionContext_Notify_NoopWhenNilFn(t *testing.T) {
-	// notifyFn is not set in makeTestActionContext — Notify must be a no-op.
+// TestActionContext_Notify_ErrorsWhenUnwired replaces
+// TestActionContext_Notify_NoopWhenNilFn.
+//
+// NotifyFn is set nowhere in the repository, so every Notify call in
+// production returned nil and sent nothing. A business module asking for an
+// approval request to be sent got success and silence, which is the worst
+// available answer: a dropped notification that reports as delivered cannot
+// be noticed, retried, or alerted on. Until the capability is wired, saying
+// so is the honest behaviour (K0-6).
+func TestActionContext_Notify_ErrorsWhenUnwired(t *testing.T) {
+	// notifyFn is not set in makeTestActionContext.
 	ac := makeTestActionContext(events.NoopPublisher{})
 	err := ac.Notify(context.Background(), def.ActionNotification{
 		UserIDs: []uuid.UUID{uuid.New()},
 		Subject: "Test notification",
 		Body:    "Hello",
 	})
-	if err != nil {
-		t.Errorf("Notify: expected nil error when notifyFn is nil; got %v", err)
+	if err == nil {
+		t.Error("Notify returned nil with no notification backend wired: " +
+			"the caller believes a notification was sent when none was")
 	}
 }
 

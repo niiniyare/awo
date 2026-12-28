@@ -279,11 +279,11 @@ func Register(app *fiber.App, schema *compiler.CompiledSchema, opts RegisterOpti
 			actionName := action.Name // capture loop var
 			if opts.Authz != nil {
 				entity.Post("/:id/"+actionName, authz.RequirePermission(opts.Authz, perm, actionName), func(c *fiber.Ctx) error {
-					return h.Action(c)
+					return h.Action(c, actionName)
 				})
 			} else {
 				entity.Post("/:id/"+actionName, func(c *fiber.Ctx) error {
-					return h.Action(c)
+					return h.Action(c, actionName)
 				})
 			}
 		}

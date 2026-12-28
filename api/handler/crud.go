@@ -384,15 +384,22 @@ func (e *batchDeleteError) Error() string {
 
 func (e *batchDeleteError) Unwrap() error { return e.err }
 
-// Action handles POST /api/v1/entities/:entity/:id/:action
-func (h *EntityHandler) Action(c *fiber.Ctx) error {
+// Action handles POST /api/v1/{module}/{resource}/:id/{action}.
+//
+// actionName is passed in rather than read from the path. The router mounts
+// one literal route per declared action ("/:id/submit"), so there is no
+// ":action" path parameter to read — c.Params("action") returned the empty
+// string, no entry matched in ActionsByName, and every custom action
+// invocation answered 404 "Action not found: ". The defect was invisible
+// because nothing exercised an action route over HTTP; the first test that
+// did (api/router/action_transaction_pg_test.go) found it immediately.
+func (h *EntityHandler) Action(c *fiber.Ctx, actionName string) error {
 	id, err := parseUUID(c, "id")
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(response.Wrap(&runtime.ValidationError{
 			Fields: map[string]string{"id": "must be a valid UUID"},
 		}))
 	}
-	actionName := c.Params("action")
 	actionDef, ok := h.schema.ActionsByName[actionName]
 	if !ok {
 		return c.Status(fiber.StatusNotFound).JSON(response.Wrap(&runtime.BusinessError{
@@ -414,16 +421,41 @@ func (h *EntityHandler) Action(c *fiber.Ctx) error {
 		}))
 	}
 
-	actx := &def.ActionContext{
-		Ctx:      c.UserContext(),
-		RecordID: id,
-		Actor:    actor,
-		Body:     c.Body(),
-		Runtime:  rt,
-	}
-	result, err := actionDef.HandlerFunc(actx)
-	if err != nil {
-		return h.handleError(c, err)
+	// One transaction for the whole action (K0-6).
+	//
+	// The handler used to be called bare. Anything it wrote through
+	// ActionContext.Repo committed statement by statement, so a handler that
+	// updated two records and failed between them left the first committed —
+	// and an action that failed after writing reported the failure while
+	// keeping the write. A handler could open its own transaction via
+	// Runtime.Tx, but nothing required it, and the ones that did not were
+	// indistinguishable from the ones that did.
+	//
+	// WithTx is reentrant: a handler that still calls Runtime.Tx joins this
+	// transaction rather than nesting a second one, so no existing handler
+	// changes behaviour beyond gaining atomicity.
+	//
+	// Not yet covered, and deliberately so: a custom action still writes no
+	// audit record of its own and its writes are not row_version-checked
+	// (def.ActionEntityRepo passes no expectation — see api/service's
+	// action_repo.go). Both belong to the K1 executor, which takes ownership
+	// of actions; wiring them here would mean building half an executor in
+	// the HTTP layer and then removing it.
+	var result any
+	txErr := h.svc.WithTx(c.UserContext(), func(txCtx context.Context) error {
+		actx := &def.ActionContext{
+			Ctx:      txCtx,
+			RecordID: id,
+			Actor:    actor,
+			Body:     c.Body(),
+			Runtime:  rt,
+		}
+		var hErr error
+		result, hErr = actionDef.HandlerFunc(actx)
+		return hErr
+	})
+	if txErr != nil {
+		return h.handleError(c, txErr)
 	}
 	return c.JSON(response.Success{Data: result})
 }
